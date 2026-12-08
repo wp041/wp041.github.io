@@ -1,6 +1,6 @@
-// world — 自分用の無限テキストキャンバス（Your World of Text 風、日本語・AA対応）
+// world — みんなで書ける無限テキストキャンバス（Your World of Text 風、日本語・AA対応）
 // 1マス = 半角1文字。全角（Shift_JIS の2バイト文字や CJK）は2マスを使う（MS ゴシックと同じ字幅の決まり）
-// データは localStorage に 32x16 マスのチャンク単位で保存する
+// 内容は自宅サーバー（_server/server.py）に WebSocket で保存・同期する。書き込みはすべて履歴に残り、年表で再生できる
 (() => {
   'use strict';
 
@@ -13,11 +13,10 @@
   const MIN_FS = 6;
   const MAX_FS = 72;
   const DEFAULT_FS = 16;
-
-  const params = new URLSearchParams(location.search);
-  const WORLD = (params.get('w') || 'main').replace(/[^\w\-ぁ-んァ-ヶー一-龠]/g, '').slice(0, 40) || 'main';
-  const KEY_CHUNK = `tw:${WORLD}:c:`;
-  const KEY_VIEW = `tw:${WORLD}:view`;
+  // 公開サイトからは Cloudflare Tunnel 経由、手元（LAN）で開いたときは自宅サーバーへ直接
+  const WS_URL = new URLSearchParams(location.search).get('server') ||
+    (location.protocol === 'https:' ? 'wss://world.okiko.cc/' : 'ws://192.168.10.14:8095/');
+  const KEY_VIEW = 'tw:board:view';
   const KEY_PREFS = 'tw:prefs';
 
   // ===== 字幅 =====
@@ -72,40 +71,44 @@
     return out;
   }
 
-  // ===== データ =====
-  const chunks = new Map(); // "cx,cy" -> { cx, cy, cells: string[], n }
-  const dirty = new Set();
+  // ===== マス目のデータ =====
+  // Map<"cx,cy", { cells: string[], n }>。いまの状態（chunks）と年表の再生用（tl.chunks）で同じ形を使う
+  function newChunk() { return { cells: new Array(CHUNK_W * CHUNK_H).fill(''), n: 0 }; }
 
-  function getChunk(cx, cy, create) {
+  function getIn(map, x, y) {
+    const cx = Math.floor(x / CHUNK_W), cy = Math.floor(y / CHUNK_H);
+    const c = map.get(cx + ',' + cy);
+    return c ? c.cells[(y - cy * CHUNK_H) * CHUNK_W + (x - cx * CHUNK_W)] : '';
+  }
+
+  // 戻り値: 変わる前の値（変わらなければ null）
+  function setIn(map, x, y, v) {
+    const cx = Math.floor(x / CHUNK_W), cy = Math.floor(y / CHUNK_H);
     const k = cx + ',' + cy;
-    let c = chunks.get(k);
-    if (!c && create) {
-      c = { cx, cy, cells: new Array(CHUNK_W * CHUNK_H).fill(''), n: 0 };
-      chunks.set(k, c);
+    let c = map.get(k);
+    if (!c) {
+      if (v === '') return null;
+      c = newChunk();
+      map.set(k, c);
     }
-    return c;
-  }
-
-  function cellAt(x, y) {
-    const cx = Math.floor(x / CHUNK_W), cy = Math.floor(y / CHUNK_H);
-    const c = chunks.get(cx + ',' + cy);
-    if (!c) return '';
-    return c.cells[(y - cy * CHUNK_H) * CHUNK_W + (x - cx * CHUNK_W)];
-  }
-
-  let tx = null; // 記録中の取り消し単位
-  function rawSet(x, y, v) {
-    const cx = Math.floor(x / CHUNK_W), cy = Math.floor(y / CHUNK_H);
-    const c = getChunk(cx, cy, v !== '');
-    if (!c) return; // 空のチャンクに空を書く
     const i = (y - cy * CHUNK_H) * CHUNK_W + (x - cx * CHUNK_W);
     const old = c.cells[i];
-    if (old === v) return;
+    if (old === v) return null;
     c.cells[i] = v;
     c.n += (v !== '') - (old !== '');
+    return old;
+  }
+
+  const chunks = new Map();
+  function cellAt(x, y) { return getIn(chunks, x, y); }
+
+  let tx = null; // 記録中の取り消し単位
+  // 自分の書き込み: 画面に反映してサーバーに送る
+  function rawSet(x, y, v) {
+    const old = setIn(chunks, x, y, v);
+    if (old === null) return;
     if (tx) tx.changes.push([x, y, old, v]);
-    dirty.add(cx + ',' + cy);
-    scheduleSave();
+    net.queue(x, y, v);
   }
 
   // (x,y) を占めている文字をまるごと消す（全角の片割れなら相方も）
@@ -131,62 +134,145 @@
     return w;
   }
 
-  // ===== 保存 =====
-  let saveTimer = 0;
-  function scheduleSave() {
-    if (!saveTimer) saveTimer = setTimeout(flushSave, 400);
-  }
-  function flushSave() {
-    clearTimeout(saveTimer);
-    saveTimer = 0;
-    try {
-      for (const k of dirty) {
-        const c = chunks.get(k);
-        if (!c || c.n === 0) {
-          localStorage.removeItem(KEY_CHUNK + k);
-          if (c) chunks.delete(k);
-          continue;
+  // ===== 通信 =====
+  const net = (() => {
+    let ws = null;
+    let online = false;
+    let people = 0;
+    let retry = 0;
+    let outbox = []; // 送る前の書き込み [x, y, v]
+    let sendTimer = 0;
+    const loaded = new Set(); // 中身を受け取ったチャンク
+    const requested = new Set(); // 問い合わせ中のチャンク
+    const pendingLocal = new Map(); // 問い合わせ中のチャンクに自分が書いたもの（届いた中身の上に書き直す）
+    let histCb = null;
+
+    function connect() {
+      try { ws = new WebSocket(WS_URL); } catch (_) { scheduleReconnect(); return; }
+      ws.onopen = () => {
+        online = true;
+        retry = 0;
+        requested.clear();
+        loaded.clear(); // つながり直したら見えている所を取り直す
+        flush();
+        requestRender();
+      };
+      ws.onclose = () => {
+        online = false;
+        ws = null;
+        if (histCb) { histCb(null); histCb = null; }
+        scheduleReconnect();
+        requestRender();
+      };
+      ws.onerror = () => { };
+      ws.onmessage = (ev) => {
+        let m;
+        try { m = JSON.parse(ev.data); } catch (_) { return; }
+        if (m.t === 'c') {
+          for (const k in m.c) {
+            const c = newChunk();
+            for (const [i, v] of m.c[k]) { if (i >= 0 && i < c.cells.length && v) { c.cells[i] = v; c.n++; } }
+            chunks.set(k, c);
+            requested.delete(k);
+            loaded.add(k);
+            const mine = pendingLocal.get(k);
+            if (mine) { for (const [x, y, v] of mine) setIn(chunks, x, y, v); pendingLocal.delete(k); }
+          }
+          requestRender();
+        } else if (m.t === 'w') {
+          for (const [x, y, v] of m.e) setIn(chunks, x, y, v);
+          if (tl) tl.addLive(m.ts, m.e);
+          requestRender();
+        } else if (m.t === 'n') {
+          people = m.n;
+          requestRender();
+        } else if (m.t === 'h') {
+          if (histCb) histCb(m);
+        } else if (m.t === 'slow') {
+          toast('書き込みが速すぎるので、一部が保存されませんでした', 4000);
         }
-        const obj = {};
-        c.cells.forEach((v, i) => { if (v) obj[i] = v; });
-        localStorage.setItem(KEY_CHUNK + k, JSON.stringify(obj));
+      };
+    }
+
+    function scheduleReconnect() {
+      const ms = Math.min(15000, 500 * 2 ** retry++);
+      setTimeout(connect, ms);
+    }
+
+    function send(obj) {
+      if (ws && ws.readyState === 1) { ws.send(JSON.stringify(obj)); return true; }
+      return false;
+    }
+
+    function queue(x, y, v) {
+      outbox.push([x, y, v]);
+      const k = Math.floor(x / CHUNK_W) + ',' + Math.floor(y / CHUNK_H);
+      if (!loaded.has(k)) {
+        if (!pendingLocal.has(k)) pendingLocal.set(k, []);
+        pendingLocal.get(k).push([x, y, v]);
       }
-      dirty.clear();
-    } catch (e) {
-      toast('保存できませんでした（容量オーバー？）: ' + e.message, 5000);
+      if (!sendTimer) sendTimer = setTimeout(flush, 40);
     }
-  }
 
-  function parseChunk(k, str) {
-    const [cx, cy] = k.split(',').map(Number);
-    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
-    if (str == null) { chunks.delete(k); return; }
-    let obj;
-    try { obj = JSON.parse(str); } catch (_) { return; }
-    const c = { cx, cy, cells: new Array(CHUNK_W * CHUNK_H).fill(''), n: 0 };
-    for (const i in obj) {
-      const idx = +i;
-      if (idx >= 0 && idx < c.cells.length && typeof obj[i] === 'string' && obj[i]) { c.cells[idx] = obj[i]; c.n++; }
+    function flush() {
+      clearTimeout(sendTimer);
+      sendTimer = 0;
+      if (!outbox.length) return;
+      // 同じマスへの書き込みは最後のものだけ送る
+      const last = new Map();
+      for (const e of outbox) last.set(e[0] + ',' + e[1], e);
+      const list = [...last.values()];
+      for (let i = 0; i < list.length; i += 3000) {
+        if (!send({ t: 'w', e: list.slice(i, i + 3000) })) return; // つながっていなければ溜めておく
+      }
+      outbox = [];
     }
-    chunks.set(k, c);
-  }
 
-  function loadAll() {
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key && key.startsWith(KEY_CHUNK)) parseChunk(key.slice(KEY_CHUNK.length), localStorage.getItem(key));
+    // 見えている範囲（＋周り1チャンク）を問い合わせる
+    function want(cx0, cy0, cx1, cy1) {
+      if (!online) return;
+      const need = [];
+      for (let cy = cy0 - 1; cy <= cy1 + 1; cy++) {
+        for (let cx = cx0 - 1; cx <= cx1 + 1; cx++) {
+          const k = cx + ',' + cy;
+          if (!loaded.has(k) && !requested.has(k)) { requested.add(k); need.push(k); }
+        }
+      }
+      for (let i = 0; i < need.length; i += 200) send({ t: 'get', c: need.slice(i, i + 200) });
+      // 遠くに行ったチャンクは捨てる（メモリ節約）
+      if (loaded.size > 4000) {
+        for (const k of loaded) {
+          const [cx, cy] = k.split(',').map(Number);
+          if (cx < cx0 - 8 || cx > cx1 + 8 || cy < cy0 - 8 || cy > cy1 + 8) { loaded.delete(k); chunks.delete(k); }
+        }
+      }
     }
-  }
 
-  // 別タブで書いた内容を反映
-  addEventListener('storage', (e) => {
-    if (e.key && e.key.startsWith(KEY_CHUNK)) {
-      parseChunk(e.key.slice(KEY_CHUNK.length), e.newValue);
-      requestRender();
+    // 履歴をすべて取ってくる
+    function history(onPage) {
+      return new Promise((resolve, reject) => {
+        const all = [];
+        let after = 0;
+        histCb = (m) => {
+          if (!m) { reject(new Error('切断されました')); return; }
+          for (const e of m.e) all.push(e);
+          if (m.e.length) after = m.e[m.e.length - 1][0];
+          onPage(all.length);
+          if (m.more) send({ t: 'h', after });
+          else { histCb = null; resolve(all); }
+        };
+        if (!send({ t: 'h', after: 0 })) { histCb = null; reject(new Error('サーバーにつながっていません')); }
+      });
     }
-  });
-  addEventListener('pagehide', () => { flushSave(); saveView(); });
-  document.addEventListener('visibilitychange', () => { if (document.hidden) { flushSave(); saveView(); } });
+
+    addEventListener('pagehide', flush);
+    return {
+      connect, queue, flush, want, history,
+      get online() { return online; },
+      get people() { return people; },
+      isLoaded: (k) => loaded.has(k),
+    };
+  })();
 
   // ===== 設定・表示状態 =====
   let prefs = {};
@@ -210,6 +296,7 @@
   let comp = ''; // IME 変換中の文字列
   let composing = false;
   let focused = false;
+  let tl = null; // 年表モードのときの状態
 
   function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
 
@@ -221,8 +308,11 @@
   const menuBtn = document.getElementById('tw-menu-btn');
   const menu = document.getElementById('tw-menu');
   const help = document.getElementById('tw-help');
-  const fileInput = document.getElementById('tw-file');
   const toastEl = document.getElementById('tw-toast');
+  const tlBar = document.getElementById('tw-timeline');
+  const tlRange = document.getElementById('tw-tl-range');
+  const tlPlay = document.getElementById('tw-tl-play');
+  const tlDate = document.getElementById('tw-tl-date');
   let W = 0, H = 0, dpr = 1;
 
   function resize() {
@@ -239,8 +329,8 @@
   const darkMQ = matchMedia('(prefers-color-scheme: dark)');
   function updateTheme() {
     theme = darkMQ.matches
-      ? { bg: '#111', fg: '#e8e8e8', grid: 'rgba(255,255,255,.07)', cursor: 'rgba(255,214,0,.45)', cursorLine: '#c9a800', sel: 'rgba(80,140,255,.30)', comp: 'rgba(255,255,255,.12)', axis: 'rgba(255,255,255,.12)' }
-      : { bg: '#fff', fg: '#111', grid: 'rgba(0,0,0,.06)', cursor: 'rgba(255,214,0,.55)', cursorLine: '#b89600', sel: 'rgba(60,120,255,.22)', comp: 'rgba(0,0,0,.06)', axis: 'rgba(0,0,0,.10)' };
+      ? { bg: '#111', fg: '#e8e8e8', grid: 'rgba(255,255,255,.07)', cursor: 'rgba(255,214,0,.45)', cursorLine: '#c9a800', sel: 'rgba(80,140,255,.30)', comp: 'rgba(255,255,255,.12)', axis: 'rgba(255,255,255,.12)', loading: 'rgba(255,255,255,.03)' }
+      : { bg: '#fff', fg: '#111', grid: 'rgba(0,0,0,.06)', cursor: 'rgba(255,214,0,.55)', cursorLine: '#b89600', sel: 'rgba(60,120,255,.22)', comp: 'rgba(0,0,0,.06)', axis: 'rgba(0,0,0,.10)', loading: 'rgba(0,0,0,.03)' };
     requestRender();
   }
   darkMQ.addEventListener('change', updateTheme);
@@ -300,18 +390,28 @@
     ctx.fillStyle = theme.bg;
     ctx.fillRect(0, 0, W, H);
 
+    const src = tl ? tl.chunks : chunks;
     const x0 = Math.floor(vx), y0 = Math.floor(vy);
     const cols = Math.ceil(W / cw) + 2, rows = Math.ceil(H / ch) + 2;
     const sx = (x) => (x - vx) * cw;
     const sy = (y) => (y - vy) * ch;
+    const xa = x0 - 1, xb = x0 + cols, ya = y0, yb = y0 + rows;
+    const cx0 = Math.floor(xa / CHUNK_W), cx1 = Math.floor(xb / CHUNK_W);
+    const cy0 = Math.floor(ya / CHUNK_H), cy1 = Math.floor(yb / CHUNK_H);
+    if (!tl) net.want(cx0, cy0, cx1, cy1);
+
+    // まだ届いていないチャンクはうっすら塗る
+    if (!tl) {
+      ctx.fillStyle = theme.loading;
+      for (let cy = cy0; cy <= cy1; cy++) for (let cx = cx0; cx <= cx1; cx++) {
+        if (!net.isLoaded(cx + ',' + cy)) ctx.fillRect(sx(cx * CHUNK_W), sy(cy * CHUNK_H), CHUNK_W * cw, CHUNK_H * ch);
+      }
+    }
 
     // グリッド
     if (showGrid) {
       ctx.fillStyle = theme.grid;
-      for (let c = 0; c < cols; c++) {
-        const x = x0 + c;
-        ctx.fillRect(Math.round(sx(x)), 0, 1, H);
-      }
+      for (let c = 0; c < cols; c++) ctx.fillRect(Math.round(sx(x0 + c)), 0, 1, H);
       for (let r = 0; r < rows; r++) ctx.fillRect(0, Math.round(sy(y0 + r)), W, 1);
     }
     // 原点の目印
@@ -319,14 +419,14 @@
     ctx.fillRect(Math.round(sx(0)) - 1, Math.round(sy(0)), 1, ch);
 
     // 選択範囲
-    if (sel) {
+    if (sel && !tl) {
       const s = normSel();
       ctx.fillStyle = theme.sel;
       ctx.fillRect(sx(s.x0), sy(s.y0), (s.x1 - s.x0 + 1) * cw, (s.y1 - s.y0 + 1) * ch);
     }
 
     // カーソル
-    if (!comp) {
+    if (!comp && !tl) {
       const cwid = curWidth();
       if (focused) {
         ctx.fillStyle = theme.cursor;
@@ -343,10 +443,9 @@
     ctx.textBaseline = 'alphabetic';
     ctx.fillStyle = theme.fg;
     const baseOff = (ch - fontSize) / 2 + fontSize * baselineRatio;
-    const xa = x0 - 1, xb = x0 + cols, ya = y0, yb = y0 + rows;
-    for (let cy = Math.floor(ya / CHUNK_H); cy <= Math.floor(yb / CHUNK_H); cy++) {
-      for (let cx = Math.floor(xa / CHUNK_W); cx <= Math.floor(xb / CHUNK_W); cx++) {
-        const c = chunks.get(cx + ',' + cy);
+    for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const c = src.get(cx + ',' + cy);
         if (!c || c.n === 0) continue;
         const bx = cx * CHUNK_W, by = cy * CHUNK_H;
         const ly0 = Math.max(0, ya - by), ly1 = Math.min(CHUNK_H - 1, yb - by);
@@ -407,12 +506,12 @@
   let hudText = '';
   function updateHud() {
     let t = `${cursor.x}, ${cursor.y}`;
-    if (sel) { const s = normSel(); t += `  選択 ${s.x1 - s.x0 + 1}×${s.y1 - s.y0 + 1}`; }
-    if (WORLD !== 'main') t += `  ·  ${WORLD}`;
+    if (sel && !tl) { const s = normSel(); t += `  選択 ${s.x1 - s.x0 + 1}×${s.y1 - s.y0 + 1}`; }
+    t += net.online ? `  ·  ● ${net.people}人` : '  ·  ○ 接続中…';
     if (t !== hudText) { hud.textContent = t; hudText = t; }
   }
 
-  // ===== 取り消し =====
+  // ===== 取り消し（自分の書き込みだけ。戻した結果もふつうの書き込みとして送られる） =====
   const undoStack = [], redoStack = [];
   let lastKind = '', lastTime = 0;
   function begin(kind) {
@@ -450,6 +549,7 @@
 
   // ===== 編集 =====
   function insertText(text, kind) {
+    if (tl) return;
     text = text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ');
     begin(kind);
     // 貼り付けは2行目以降も貼り始めた列にそろえる（AAが崩れないように）
@@ -559,6 +659,7 @@
   }
   let viewTimer = 0;
   function saveViewSoon() { clearTimeout(viewTimer); viewTimer = setTimeout(saveView, 800); }
+  addEventListener('pagehide', saveView);
 
   function cellFromScreen(px, py) {
     return { x: Math.floor(vx + px / cw), y: Math.floor(vy + py / ch) };
@@ -581,6 +682,15 @@
   ta.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     const mod = e.ctrlKey || e.metaKey;
+    if (tl) {
+      if (e.key === 'Escape') closeTimeline();
+      else if (e.key === ' ') tl.toggle();
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        tl.seek(tl.idx + (e.key === 'ArrowLeft' ? -1 : 1) * Math.max(1, Math.round(tl.edits.length / 200)));
+      } else if (!mod) return;
+      e.preventDefault();
+      return;
+    }
     if (mod) {
       const k = e.key.toLowerCase();
       if (k === 'z' && !e.shiftKey) { undo(); e.preventDefault(); }
@@ -622,7 +732,7 @@
     flushInput();
   });
   ta.addEventListener('compositionstart', () => { composing = true; comp = ''; sel = null; requestRender(); });
-  ta.addEventListener('compositionupdate', (e) => { comp = e.data || ''; requestRender(); });
+  ta.addEventListener('compositionupdate', (e) => { comp = tl ? '' : (e.data || ''); requestRender(); });
   ta.addEventListener('compositionend', () => {
     composing = false;
     comp = '';
@@ -631,7 +741,7 @@
   });
   // スマホのキーボードは BS が keydown で来ないことがある
   ta.addEventListener('beforeinput', (e) => {
-    if (composing || e.isComposing) return;
+    if (composing || e.isComposing || tl) return;
     if (e.inputType === 'deleteContentBackward' && ta.value === '') { e.preventDefault(); backspace(); requestRender(); }
     else if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') {
       e.preventDefault(); cursor.y++; cursor.x = anchorX; normalizeCursor(); ensureVisible(); requestRender();
@@ -639,13 +749,13 @@
   });
 
   ta.addEventListener('copy', (e) => {
-    if (!sel) return;
+    if (!sel || tl) return;
     e.clipboardData.setData('text/plain', selText());
     e.preventDefault();
     toast('コピーしました');
   });
   ta.addEventListener('cut', (e) => {
-    if (!sel) return;
+    if (!sel || tl) return;
     e.clipboardData.setData('text/plain', selText());
     e.preventDefault();
     clearSel();
@@ -655,7 +765,7 @@
   ta.addEventListener('paste', (e) => {
     const t = e.clipboardData.getData('text/plain');
     e.preventDefault();
-    if (!t) return;
+    if (!t || tl) return;
     if (sel) { const s = normSel(); placeCursor(s.x0, s.y0); }
     insertText(t, 'paste');
     breakMerge();
@@ -681,11 +791,11 @@
     }
     if (pointers.size > 2) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const mode = e.shiftKey ? 'select' : 'pan';
+    const mode = e.shiftKey && !tl ? 'select' : 'pan';
     drag = { sx: e.clientX, sy: e.clientY, lx: e.clientX, ly: e.clientY, moved: false, mode };
     if (mode === 'select') {
       const c = cellFromScreen(e.clientX, e.clientY);
-      if (sel && e.shiftKey && !e.altKey) { /* 既存の選択の起点から伸ばす */ sel.bx = c.x; sel.by = c.y; }
+      if (sel) { sel.bx = c.x; sel.by = c.y; } // 既存の選択を伸ばす
       else sel = { ax: c.x, ay: c.y, bx: c.x, by: c.y };
       requestRender();
     }
@@ -735,7 +845,7 @@
     if (!drag) return;
     const d = drag;
     drag = null;
-    if (e.type === 'pointerup' && !d.moved) {
+    if (e.type === 'pointerup' && !d.moved && !tl) {
       const c = cellFromScreen(e.clientX, e.clientY);
       if (d.mode === 'pan') { sel = null; placeCursor(c.x, c.y); }
       else if (sel && sel.ax === sel.bx && sel.ay === sel.by) { sel = null; placeCursor(c.x, c.y); }
@@ -770,6 +880,88 @@
     if (document.activeElement === document.body && menu.hidden && help.hidden && !e.ctrlKey && !e.metaKey && e.key.length === 1) focusInput();
   });
 
+  // ===== 年表（履歴の再生） =====
+  function fmtDate(ts) {
+    const d = new Date(ts);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  async function openTimeline() {
+    if (tl) return;
+    sel = null;
+    tlBar.hidden = false;
+    tlRange.disabled = true;
+    tlPlay.disabled = true;
+    tlDate.textContent = '履歴を読み込み中…';
+    let edits;
+    try {
+      edits = await net.history((n) => { tlDate.textContent = `履歴を読み込み中… ${n.toLocaleString()} 件`; });
+    } catch (err) {
+      tlDate.textContent = '読み込めませんでした: ' + err.message;
+      return;
+    }
+    // edits: [id, ts, x, y, v]
+    tl = {
+      edits,
+      chunks: new Map(),
+      applied: 0, // tl.chunks に反映済みの件数
+      idx: edits.length, // 表示している時点（この件数まで反映した状態）
+      playing: false,
+      seek(n) {
+        n = clamp(Math.round(n), 0, this.edits.length);
+        if (n < this.applied) { this.chunks = new Map(); this.applied = 0; }
+        for (let i = this.applied; i < n; i++) { const e = this.edits[i]; setIn(this.chunks, e[2], e[3], e[4]); }
+        this.applied = n;
+        this.idx = n;
+        tlRange.max = this.edits.length;
+        tlRange.value = n;
+        tlDate.textContent = this.edits.length === 0 ? 'まだ何も書かれていません'
+          : n === 0 ? `はじまり（${fmtDate(this.edits[0][1])}〜）`
+            : `${fmtDate(this.edits[n - 1][1])}  ·  ${n.toLocaleString()} / ${this.edits.length.toLocaleString()}`;
+        requestRender();
+      },
+      toggle() {
+        if (this.playing) { this.playing = false; tlPlay.textContent = '▶'; return; }
+        if (this.idx >= this.edits.length) this.seek(0);
+        this.playing = true;
+        tlPlay.textContent = '❚❚';
+        const step = Math.max(1, Math.ceil(this.edits.length / (20 * 60))); // 全体を約20秒で
+        const tick = () => {
+          if (!this.playing || tl !== this) return;
+          this.seek(this.idx + step);
+          if (this.idx >= this.edits.length) { this.playing = false; tlPlay.textContent = '▶'; return; }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      },
+      // 見ている間に届いた書き込みも年表の最後に足す
+      addLive(ts, cells) {
+        const atEnd = this.idx === this.edits.length;
+        for (const [x, y, v] of cells) this.edits.push([0, ts, x, y, v]);
+        if (atEnd && !this.playing) this.seek(this.edits.length);
+        else tlRange.max = this.edits.length;
+      },
+    };
+    tlRange.disabled = false;
+    tlPlay.disabled = false;
+    tl.seek(edits.length);
+    focusInput();
+  }
+
+  function closeTimeline() {
+    if (tl) tl.playing = false;
+    tl = null;
+    tlBar.hidden = true;
+    tlPlay.textContent = '▶';
+    focusInput();
+    requestRender();
+  }
+
+  tlRange.addEventListener('input', () => { if (tl) { tl.playing = false; tlPlay.textContent = '▶'; tl.seek(+tlRange.value); } });
+  tlPlay.addEventListener('click', () => { if (tl) tl.toggle(); });
+  document.getElementById('tw-tl-close').addEventListener('click', closeTimeline);
+
   // ===== メニュー =====
   function openMenu() { menu.hidden = false; updateMenuLabels(); }
   function closeMenu() { menu.hidden = true; focusInput(); }
@@ -792,80 +984,21 @@
       }
       case 'origin': placeCursor(0, 0); centerOn(0, 0); break;
       case 'link': {
-        const url = `${location.origin}${location.pathname}${location.search}#${cursor.x},${cursor.y}`;
+        const url = `${location.origin}${location.pathname}#${cursor.x},${cursor.y}`;
         navigator.clipboard.writeText(url).then(() => toast('リンクをコピーしました'), () => prompt('リンク', url));
         break;
       }
+      case 'timeline': openTimeline(); break;
       case 'grid': showGrid = !showGrid; prefs.grid = showGrid; savePrefs(); updateMenuLabels(); break;
       case 'zoomin': zoomAt(W / 2, H / 2, fontSize + 2); break;
       case 'zoomout': zoomAt(W / 2, H / 2, fontSize - 2); break;
-      case 'world': {
-        const name = prompt('ワールド名（英数字・かな漢字。空欄で main）', WORLD === 'main' ? '' : WORLD);
-        if (name !== null) {
-          flushSave(); saveView();
-          location.href = location.pathname + (name.trim() ? '?w=' + encodeURIComponent(name.trim()) : '');
-        }
-        break;
-      }
-      case 'export': exportWorld(); break;
-      case 'import': fileInput.value = ''; fileInput.click(); break;
       case 'help': help.hidden = false; break;
-      case 'home': flushSave(); saveView(); location.href = '/'; break;
+      case 'home': net.flush(); saveView(); location.href = '/'; break;
     }
     if (menu.hidden && help.hidden) focusInput();
     requestRender();
   });
   help.querySelector('.close').addEventListener('click', () => { help.hidden = true; prefs.helped = true; savePrefs(); focusInput(); });
-
-  // ===== 書き出し・読み込み =====
-  function exportWorld() {
-    flushSave();
-    const out = { format: 'wp041-world', version: 1, world: WORLD, chunkW: CHUNK_W, chunkH: CHUNK_H, exported: new Date().toISOString(), chunks: {} };
-    for (const [k, c] of chunks) {
-      if (!c.n) continue;
-      const obj = {};
-      c.cells.forEach((v, i) => { if (v) obj[i] = v; });
-      out.chunks[k] = obj;
-    }
-    const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
-    const a = document.createElement('a');
-    const d = new Date();
-    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-    a.href = URL.createObjectURL(blob);
-    a.download = `world-${WORLD}-${stamp}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  }
-
-  fileInput.addEventListener('change', async () => {
-    const f = fileInput.files[0];
-    if (!f) return;
-    let data;
-    try { data = JSON.parse(await f.text()); } catch (_) { toast('JSON を読めませんでした', 4000); return; }
-    if (!data || data.format !== 'wp041-world' || !data.chunks) { toast('world の書き出しファイルではありません', 4000); return; }
-    const cwn = data.chunkW || CHUNK_W, chn = data.chunkH || CHUNK_H;
-    if (!confirm(`「${data.world}」の内容をこのワールド（${WORLD}）に重ねて書き込みます。同じマスは上書きされます（Ctrl+Z で戻せます）。`)) return;
-    begin('import');
-    let count = 0;
-    for (const k in data.chunks) {
-      const [cx, cy] = k.split(',').map(Number);
-      if (!Number.isFinite(cx) || !Number.isFinite(cy)) continue;
-      const obj = data.chunks[k];
-      for (const i in obj) {
-        const v = obj[i];
-        if (typeof v !== 'string' || !v) continue;
-        const idx = +i;
-        const x = cx * cwn + (idx % cwn), y = cy * chn + Math.floor(idx / cwn);
-        rawSet(x, y, v);
-        count++;
-      }
-    }
-    commit();
-    breakMerge();
-    toast(`${count} マス読み込みました`);
-    requestRender();
-    focusInput();
-  });
 
   // ===== トースト =====
   let toastTimer = 0;
@@ -887,7 +1020,6 @@
   }
   addEventListener('hashchange', jumpToHash);
 
-  loadAll();
   resize();
   updateTheme();
   if (!jumpToHash()) {
@@ -906,6 +1038,7 @@
     }).catch(() => { });
   }
   updateBaseline();
+  net.connect();
   focusInput();
   requestRender();
 })();
