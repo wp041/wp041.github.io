@@ -19,7 +19,6 @@
   const KEY_VIEW = 'tw:board:view';
   const KEY_PREFS = 'tw:prefs';
   const KEY_PROT = 'tw:board:protected';
-  const HOME_VIEW = { x: -4, y: -3 };
 
   // ===== 字幅 =====
   // Shift_JIS（Windows-31J）の2バイト文字は全角。MS ゴシック / BIZ UDゴシックの字幅と一致する
@@ -675,6 +674,16 @@
     else if (cursor.y + 1 > vy + rows - 2) vy = cursor.y + 1 - rows + 2;
   }
 
+  // はじめの場所: 説明文が左上に見える位置。狭い画面（スマホ）では右上の操作の文字と重ならないよう、その下から
+  function goHome() {
+    vx = -3;
+    vy = -3;
+    if (W < 700) {
+      const side = document.getElementById('tw-side').getBoundingClientRect();
+      vy = -Math.ceil((side.bottom + 8) / ch) - 1;
+    }
+  }
+
   function centerOn(x, y) {
     vx = x - W / cw / 2;
     vy = y - H / ch / 2;
@@ -1022,7 +1031,7 @@
         if (m) { placeCursor(+m[1], +m[2]); centerOn(cursor.x, cursor.y); }
         break;
       }
-      case 'origin': vx = HOME_VIEW.x; vy = HOME_VIEW.y; placeCursor(0, protBottom()); break;
+      case 'origin': goHome(); placeCursor(0, protBottom()); break;
       case 'link': {
         const url = `${location.origin}${location.pathname}#${cursor.x},${cursor.y}`;
         navigator.clipboard.writeText(url).then(() => toast('リンクをコピーしました'), () => prompt('リンク', url));
@@ -1064,7 +1073,7 @@
     if (v && Number.isFinite(v.vx)) {
       vx = v.vx; vy = v.vy; cursor.x = v.x | 0; cursor.y = v.y | 0; anchorX = Number.isFinite(v.a) ? v.a : cursor.x;
     } else {
-      vx = HOME_VIEW.x; vy = HOME_VIEW.y;
+      goHome();
     }
   }
   if (document.fonts) {
