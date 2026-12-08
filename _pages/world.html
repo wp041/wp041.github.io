@@ -51,9 +51,12 @@ sitemap: false
     .menu-content { width: 100%; height: 100%; position: fixed; top: 0; left: 100%; opacity: 0; z-index: 80; background-color: #f9f9f4; transition: opacity 0.5s; overflow: auto; }
     #menu-btn-check:checked ~ .menu-content { left: 0; opacity: 1; }
     .menu-content .nav { font-size: 0.9rem; text-align: right; padding: 100px 1rem 1rem; }
-    .menu-content .nav p { margin: 1em 0; }
     .menu-content .nav a, .menu-content .nav button { color: var(--blue); text-decoration: underline; }
-    .menu-content .nav .gap { height: 1.5em; }
+    /* お知らせの流れる文字（_sass/main.scss の疑似marquee と同じ） */
+    .marquee-area { overflow: hidden; }
+    .marquee { display: inline-block; white-space: nowrap; min-width: 100%; animation: marquee 6s linear infinite; }
+    @keyframes marquee { 0% { transform: translate(100%); } 100% { transform: translate(-100%); } }
+    #menu-btn-check:checked ~ #tw-hud { visibility: hidden; }
     /* バーガーボタンの下: 座標と人数 */
     #tw-hud { position: fixed; top: 3.4rem; right: 1rem; z-index: 85; font-size: 0.7rem; font-weight: 300; text-align: right; user-select: none; pointer-events: none; font-variant-numeric: tabular-nums; }
     #tw-timeline { left: 50%; bottom: 4.2rem; transform: translateX(-50%); width: min(720px, calc(100vw - 24px)); box-sizing: border-box; padding: 6px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 0.8rem; }
@@ -83,16 +86,18 @@ sitemap: false
   <label for="menu-btn-check" class="menu-btn" aria-label="メニュー"><span></span></label>
   <div class="menu-content" id="tw-menu">
     <nav class="nav">
+      {% comment %} サイトのメニュー（_includes/left-column.jekyll）と同じ並び: お知らせ、サイトのページ、そのあとに掲示板の操作 {% endcomment %}
+      <div class="marquee-area"><div class="marquee">{% include notification.jekyll %}</div></div>
+      {% for item in site.data.navigation %}
+      <p><a href="{{ item.link }}"{% if page.url == item.link %} style="font-weight: 700;"{% endif %}>{{ item.name }}</a></p>
+      {% endfor %}
       <p><button type="button" data-act="timeline">年表</button></p>
       <p><button type="button" data-act="goto">座標へ移動…</button></p>
       <p><button type="button" data-act="origin">はじめの場所へ</button></p>
       <p><button type="button" data-act="link">この場所のリンクをコピー</button></p>
       <p><button type="button" data-act="grid">グリッド表示</button></p>
-      <p><button type="button" data-act="zoomin">拡大</button> / <button type="button" data-act="zoomout">縮小</button></p>
-      <div class="gap"></div>
-      {% for item in site.data.navigation %}
-      <p><a href="{{ item.link }}"{% if page.url == item.link %} style="font-weight: 700;"{% endif %}>{{ item.name }}</a></p>
-      {% endfor %}
+      <p><button type="button" data-act="zoomin">拡大</button></p>
+      <p><button type="button" data-act="zoomout">縮小</button></p>
     </nav>
   </div>
   <div id="tw-hud"></div>
