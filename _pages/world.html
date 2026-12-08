@@ -57,6 +57,10 @@ sitemap: false
     .marquee { display: inline-block; white-space: nowrap; min-width: 100%; animation: marquee 6s linear infinite; }
     @keyframes marquee { 0% { transform: translate(100%); } 100% { transform: translate(-100%); } }
     #menu-btn-check:checked ~ #tw-hud { visibility: hidden; }
+    /* 右カラム（サイトの .right-column / .where と同じ）。キャンバスの操作を邪魔しないようボタン以外はクリックを通す */
+    .right-column { display: inline; width: 18rem; font-size: 0.7rem; height: 100%; position: fixed; right: 0; top: 0; z-index: 3; pointer-events: none; }
+    .right-column .where { padding: 3px; position: fixed; top: 2%; }
+    .right-column button { color: var(--blue); text-decoration: underline; pointer-events: auto; }
     /* バーガーボタンの下: 座標と人数 */
     #tw-hud { position: fixed; top: 3.4rem; right: 1rem; z-index: 85; font-size: 0.7rem; font-weight: 300; text-align: right; user-select: none; pointer-events: none; font-variant-numeric: tabular-nums; }
     #tw-timeline { left: 50%; bottom: 4.2rem; transform: translateX(-50%); width: min(720px, calc(100vw - 24px)); box-sizing: border-box; padding: 6px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 0.8rem; }
@@ -91,16 +95,29 @@ sitemap: false
       {% for item in site.data.navigation %}
       <p><a href="{{ item.link }}"{% if page.url == item.link %} style="font-weight: 700;"{% endif %}>{{ item.name }}</a></p>
       {% endfor %}
-      <p><button type="button" data-act="timeline">年表</button></p>
-      <p><button type="button" data-act="goto">座標へ移動…</button></p>
-      <p><button type="button" data-act="origin">はじめの場所へ</button></p>
-      <p><button type="button" data-act="link">この場所のリンクをコピー</button></p>
-      <p><button type="button" data-act="grid">グリッド表示</button></p>
-      <p><button type="button" data-act="zoomin">拡大</button></p>
-      <p><button type="button" data-act="zoomout">縮小</button></p>
     </nav>
   </div>
   <div id="tw-hud"></div>
+
+  {% comment %} 掲示板の操作はサイトの右カラム（_sass/3-column.scss の .right-column と main.scss の .where）と同じ見た目で常に出しておく {% endcomment %}
+  <div class="right-column">
+    <div class="where">
+      <button type="button" data-act="timeline">年表</button>
+      <br>
+      <button type="button" data-act="goto">座標へ移動…</button>
+      <br>
+      <button type="button" data-act="origin">はじめの場所へ</button>
+      <br>
+      <button type="button" data-act="link">この場所のリンクをコピー</button>
+      <br>
+      <br>
+      <button type="button" data-act="grid">グリッド表示</button>
+      <br>
+      <button type="button" data-act="zoomin">拡大</button>
+      <br>
+      <button type="button" data-act="zoomout">縮小</button>
+    </div>
+  </div>
 
   <div id="tw-timeline" class="tw-panel" hidden>
     <button type="button" id="tw-tl-play" aria-label="再生">▶</button>

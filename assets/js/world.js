@@ -1000,12 +1000,12 @@
   function closeMenu() { menuCheck.checked = false; focusInput(); }
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menuCheck.checked) closeMenu(); });
   function updateMenuLabels() {
-    menu.querySelector('[data-act=grid]').textContent = showGrid ? 'グリッドを消す' : 'グリッド表示';
+    document.querySelector('[data-act=grid]').textContent = showGrid ? 'グリッドを消す' : 'グリッド表示';
   }
   updateMenuLabels();
   menuCheck.addEventListener('change', () => { if (!menuCheck.checked) focusInput(); });
 
-  menu.addEventListener('click', (e) => {
+  document.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-act]');
     if (!b) return;
     const act = b.dataset.act;
