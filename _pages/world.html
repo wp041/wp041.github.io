@@ -1,6 +1,6 @@
 ---
 layout: null
-permalink: /world/
+permalink: /yourworldoftext/
 sitemap: false
 ---
 <!DOCTYPE html>
@@ -14,18 +14,17 @@ sitemap: false
   <link rel="icon" href="/favicon.ico">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  {% comment %} BIZ UDゴシック: MS ゴシックと字幅互換の等幅フォント。等幅AA（全角=半角2つ）がそのまま崩れずに並ぶ {% endcomment %}
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=BIZ+UDGothic&display=block">
+  {% comment %} 画面まわりはサイトと同じ Noto Sans JP。キャンバスの文字は BIZ UDゴシック（MS ゴシックと字幅互換の等幅で、AAが崩れない） {% endcomment %}
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=BIZ+UDGothic&family=Noto+Emoji:wght@300..700&family=Noto+Sans+JP:wght@100..900&display=block">
   <style>
-    :root {
-      --bg: #fff; --fg: #111; --sub: #888; --panel: rgba(255, 255, 255, .92); --line: #ddd;
-      color-scheme: light dark;
+    /* サイト（_sass/main.scss）と同じ決まり: 紙色の地、青一色、Noto Sans JP 450、1px の青い線、角丸なし */
+    :root { --blue: #0500ff; --paper: #fbfbf6; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: var(--paper); color: var(--blue); }
+    body {
+      font-family: "Noto Sans JP", "Noto Emoji", sans-serif; font-size: 15px; font-weight: 450; line-height: 1.1em;
+      font-optical-sizing: auto; -webkit-text-size-adjust: 100%;
     }
-    @media (prefers-color-scheme: dark) {
-      :root { --bg: #111; --fg: #e8e8e8; --sub: #888; --panel: rgba(28, 28, 28, .92); --line: #333; }
-    }
-    html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg); }
-    body { font: 13px/1.5 "BIZ UDGothic", "MS Gothic", monospace; -webkit-text-size-adjust: 100%; }
+    button { font: inherit; color: var(--blue); background: none; border: 0; padding: 0; cursor: pointer; }
     #tw-canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: text; display: block; }
     #tw-canvas.panning { cursor: grabbing; }
     /* IME 用の見えない入力欄。カーソル位置に追従させて変換候補をそこに出す */
@@ -34,26 +33,22 @@ sitemap: false
       opacity: 0; resize: none; overflow: hidden; white-space: pre; outline: none; font-size: 16px;
       background: transparent; color: transparent; caret-color: transparent; z-index: 1; pointer-events: none;
     }
-    .tw-panel { position: fixed; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; z-index: 2; backdrop-filter: blur(4px); }
-    #tw-hud { left: 10px; bottom: 10px; padding: 3px 9px; color: var(--sub); user-select: none; pointer-events: none; font-variant-numeric: tabular-nums; }
-    #tw-menu-btn { position: fixed; right: 10px; top: 10px; z-index: 3; width: 34px; height: 34px; padding: 0; font: inherit; font-size: 18px; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
-    #tw-menu { right: 10px; top: 50px; padding: 4px 0; min-width: 200px; }
-    #tw-menu button { display: block; width: 100%; padding: 6px 14px; text-align: left; font: inherit; color: var(--fg); background: none; border: 0; cursor: pointer; }
-    #tw-menu button:hover { background: rgba(128, 128, 128, .15); }
-    #tw-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
-    #tw-help { left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 16px 22px; max-width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 40px); overflow: auto; }
-    #tw-help h2 { margin: 0 0 8px; font-size: 15px; }
-    #tw-help dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 16px; margin: 0 0 10px; }
-    #tw-help dt { white-space: nowrap; }
-    #tw-help dd { margin: 0; color: var(--sub); }
-    #tw-help p { margin: 6px 0; color: var(--sub); }
-    #tw-help .close { margin-top: 8px; font: inherit; color: var(--fg); background: none; border: 1px solid var(--line); border-radius: 4px; padding: 3px 12px; cursor: pointer; }
-    #tw-toast { left: 50%; bottom: 14px; transform: translateX(-50%); padding: 5px 12px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+    .tw-panel { position: fixed; z-index: 2; background: var(--paper); border: 1px solid var(--blue); }
+    /* 左下: 座標と人数（サイトの .credit と同じ置き方） */
+    #tw-hud { position: fixed; left: 0.5rem; bottom: 0.25rem; padding: 3px; z-index: 2; font-size: 0.7rem; font-weight: 300; user-select: none; pointer-events: none; font-variant-numeric: tabular-nums; }
+    /* 右下: ロゴ（サイトの .logo と同じ） */
+    .logo img { height: 2em; position: fixed; right: 0.5rem; bottom: 0.5rem; z-index: 2; }
+    #tw-menu-btn { position: fixed; right: 0.5rem; top: 0.5rem; z-index: 3; padding: 3px; font-size: 0.9rem; }
+    #tw-menu { right: 0.5rem; top: 2.2rem; padding: 0.4rem 0; min-width: 14em; font-size: 0.9rem; }
+    #tw-menu button { display: block; width: 100%; padding: 0.35rem 0.8rem; text-align: left; line-height: 1.4; }
+    #tw-menu button:hover { background: rgba(5, 0, 255, 0.06); }
+    #tw-menu hr { border: none; border-top: 1px solid var(--blue); margin: 0.4rem 0; }
+    #tw-timeline { left: 50%; bottom: 3rem; transform: translateX(-50%); width: min(720px, calc(100vw - 24px)); box-sizing: border-box; padding: 6px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 0.8rem; }
+    #tw-timeline button { width: 1.8em; height: 1.6em; border: 1px solid var(--blue); }
+    #tw-tl-range { flex: 1; min-width: 160px; accent-color: var(--blue); }
+    #tw-tl-date { white-space: nowrap; font-weight: 300; font-variant-numeric: tabular-nums; }
+    #tw-toast { left: 50%; bottom: 0.5rem; transform: translateX(-50%); padding: 3px 10px; font-size: 0.8rem; opacity: 0; transition: opacity .2s; pointer-events: none; }
     #tw-toast.show { opacity: 1; }
-    #tw-timeline { left: 50%; bottom: 46px; transform: translateX(-50%); width: min(720px, calc(100vw - 24px)); box-sizing: border-box; padding: 8px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    #tw-timeline button { font: inherit; font-size: 14px; width: 30px; height: 28px; padding: 0; color: var(--fg); background: none; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
-    #tw-tl-range { flex: 1; min-width: 160px; }
-    #tw-tl-date { color: var(--sub); white-space: nowrap; font-variant-numeric: tabular-nums; }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -62,40 +57,20 @@ sitemap: false
   <canvas id="tw-canvas"></canvas>
   <textarea id="tw-input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" wrap="off" aria-label="テキスト入力"></textarea>
 
-  <div id="tw-hud" class="tw-panel"></div>
+  <div id="tw-hud"></div>
+  <div class="logo"><a href="/"><img src="/assets/images/wp-logo.svg" alt="ロゴ（サイトのトップへ）"></a></div>
 
-  <button id="tw-menu-btn" type="button" aria-label="メニュー" title="メニュー">≡</button>
+  <button id="tw-menu-btn" type="button">メニュー</button>
   <div id="tw-menu" class="tw-panel" hidden>
-    <button type="button" data-act="goto">座標へ移動…</button>
-    <button type="button" data-act="origin">原点 (0, 0) へ戻る</button>
-    <button type="button" data-act="link">この場所のリンクをコピー</button>
+    <button type="button" data-act="timeline">年表</button>
     <hr>
-    <button type="button" data-act="timeline">年表（書き込みの歴史を再生）</button>
+    <button type="button" data-act="goto">座標へ移動…</button>
+    <button type="button" data-act="origin">はじめの場所へ</button>
+    <button type="button" data-act="link">この場所のリンクをコピー</button>
     <hr>
     <button type="button" data-act="grid">グリッド表示</button>
     <button type="button" data-act="zoomin">拡大</button>
     <button type="button" data-act="zoomout">縮小</button>
-    <hr>
-    <button type="button" data-act="help">使い方</button>
-    <button type="button" data-act="home">サイトへ戻る</button>
-  </div>
-
-  <div id="tw-help" class="tw-panel" hidden>
-    <h2>掲示板</h2>
-    <dl>
-      <dt>クリック / タップ</dt><dd>そこにカーソルを置く</dd>
-      <dt>ドラッグ / ホイール</dt><dd>移動（Shift+ホイールで横）</dd>
-      <dt>Shift+ドラッグ</dt><dd>矩形選択（Shift+矢印でも）</dd>
-      <dt>Ctrl+C / X / V</dt><dd>選択範囲のコピー・切り取り / 貼り付け（AAをそのまま貼れる）</dd>
-      <dt>Delete / BS</dt><dd>選択範囲を消す</dd>
-      <dt>Enter</dt><dd>最後にクリックした列の次の行へ</dd>
-      <dt>Ctrl+Z / Y</dt><dd>元に戻す / やり直し</dd>
-      <dt>Ctrl+ホイール, Ctrl +/-</dt><dd>拡大・縮小（2本指ピンチでも）</dd>
-    </dl>
-    <p>だれでも、どこにでも書けます。ほかの人の書き込みも、上から書けば消えます。書いたものはすぐ全員の画面に出ます。</p>
-    <p>全角は2マス、半角は1マス（MS ゴシック互換の BIZ UDゴシック）なので、等幅向けのAAはずれずに並びます。</p>
-    <p>書き込みはすべて記録されていて、メニューの「年表」で最初から再生できます。</p>
-    <button type="button" class="close">閉じる</button>
   </div>
 
   <div id="tw-timeline" class="tw-panel" hidden>

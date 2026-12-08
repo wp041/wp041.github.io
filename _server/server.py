@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import time
+import unicodedata
 
 from websockets.asyncio.server import broadcast, serve
 
@@ -41,6 +42,47 @@ CREATE TABLE IF NOT EXISTS edits(
 );
 """)
 
+# 書き換えできない説明文（本家 YWOT の保護されたテキストと同じ扱い）。左上が (x, y)
+README = (0, 0, [
+    "掲示板",
+    "",
+    "だれでも、どこにでも書けます。上から書けば消えます。",
+    "書いたものはすべて残り、メニューの「年表」で振り返れます。",
+])
+
+
+def char_width(ch):
+    """クライアント（world.js の gWidth）と同じ決まり: Shift_JIS の2バイト文字と東アジアの全角は2マス"""
+    cp = ord(ch)
+    if 0xFF61 <= cp <= 0xFF9F:
+        return 1
+    try:
+        if len(ch.encode("cp932")) == 2:
+            return 2
+    except UnicodeEncodeError:
+        pass
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+def make_area(x, y, lines):
+    w = max(sum(char_width(c) for c in line) for line in lines)
+    return {"x": x, "y": y, "w": w, "h": len(lines), "lines": lines}
+
+
+PROTECTED = [make_area(*README)]
+
+
+def is_protected(x, y):
+    return any(a["x"] <= x < a["x"] + a["w"] and a["y"] <= y < a["y"] + a["h"] for a in PROTECTED)
+
+
+# 保護する前に書かれていたものは消す（履歴には残る）
+with db:
+    for a in PROTECTED:
+        db.execute("DELETE FROM cells WHERE y BETWEEN ? AND ? AND x BETWEEN ? AND ?",
+                   (a["y"], a["y"] + a["h"] - 1, a["x"], a["x"] + a["w"] - 1))
+
+
 clients = set()
 
 
@@ -54,6 +96,8 @@ def valid_cell(e):
         return None
     # 制御文字は全角の右半分の印 \x01 だけ許す
     if ch != "\x01" and any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 for c in ch):
+        return None
+    if is_protected(x, y):
         return None
     return (x, y, ch)
 
@@ -84,6 +128,7 @@ def process_request(connection, request):
 
 async def handler(ws):
     clients.add(ws)
+    await ws.send(dumps({"t": "p", "areas": PROTECTED}))
     send_count()
     tokens, last = float(BUCKET_SIZE), time.monotonic()
     try:

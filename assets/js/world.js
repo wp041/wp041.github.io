@@ -18,6 +18,8 @@
     (location.protocol === 'https:' ? 'wss://world.okiko.cc/' : 'ws://192.168.10.14:8095/');
   const KEY_VIEW = 'tw:board:view';
   const KEY_PREFS = 'tw:prefs';
+  const KEY_PROT = 'tw:board:protected';
+  const HOME_VIEW = { x: -4, y: -3 };
 
   // ===== 字幅 =====
   // Shift_JIS（Windows-31J）の2バイト文字は全角。MS ゴシック / BIZ UDゴシックの字幅と一致する
@@ -100,11 +102,37 @@
   }
 
   const chunks = new Map();
-  function cellAt(x, y) { return getIn(chunks, x, y); }
+  // 保護された範囲（説明文など）。サーバーが決めて送ってくる。だれも書き換えられない
+  let protChunks = new Map();
+  let protAreas = []; // [{ x, y, w, h, lines }]
+  function isProtected(x, y) {
+    for (const a of protAreas) if (x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h) return true;
+    return false;
+  }
+  function protBottom() { return protAreas.reduce((m, a) => (a.x <= 0 && a.x + a.w > 0 ? Math.max(m, a.y + a.h + 1) : m), 0); }
+  function setProtected(areas) {
+    protAreas = Array.isArray(areas) ? areas : [];
+    protChunks = new Map();
+    for (const a of protAreas) {
+      a.lines.forEach((line, i) => {
+        let x = a.x;
+        for (const g of splitGraphemes(line)) {
+          const w = gWidth(g);
+          if (g !== ' ') { setIn(protChunks, x, a.y + i, g); if (w === 2) setIn(protChunks, x + 1, a.y + i, CONT); }
+          x += w;
+        }
+      });
+    }
+    try { localStorage.setItem(KEY_PROT, JSON.stringify(protAreas)); } catch (_) { }
+    if (isProtected(cursor.x, cursor.y)) placeCursor(0, protBottom()); // 説明文の上にカーソルがあったら下へ
+    requestRender();
+  }
+  function cellAt(x, y) { return getIn(protChunks, x, y) || getIn(chunks, x, y); }
 
   let tx = null; // 記録中の取り消し単位
   // 自分の書き込み: 画面に反映してサーバーに送る
   function rawSet(x, y, v) {
+    if (isProtected(x, y)) return;
     const old = setIn(chunks, x, y, v);
     if (old === null) return;
     if (tx) tx.changes.push([x, y, old, v]);
@@ -183,6 +211,8 @@
           for (const [x, y, v] of m.e) setIn(chunks, x, y, v);
           if (tl) tl.addLive(m.ts, m.e);
           requestRender();
+        } else if (m.t === 'p') {
+          setProtected(m.areas);
         } else if (m.t === 'n') {
           people = m.n;
           requestRender();
@@ -307,7 +337,6 @@
   const hud = document.getElementById('tw-hud');
   const menuBtn = document.getElementById('tw-menu-btn');
   const menu = document.getElementById('tw-menu');
-  const help = document.getElementById('tw-help');
   const toastEl = document.getElementById('tw-toast');
   const tlBar = document.getElementById('tw-timeline');
   const tlRange = document.getElementById('tw-tl-range');
@@ -325,15 +354,12 @@
   }
   addEventListener('resize', resize);
 
-  let theme;
-  const darkMQ = matchMedia('(prefers-color-scheme: dark)');
-  function updateTheme() {
-    theme = darkMQ.matches
-      ? { bg: '#111', fg: '#e8e8e8', grid: 'rgba(255,255,255,.07)', cursor: 'rgba(255,214,0,.45)', cursorLine: '#c9a800', sel: 'rgba(80,140,255,.30)', comp: 'rgba(255,255,255,.12)', axis: 'rgba(255,255,255,.12)', loading: 'rgba(255,255,255,.03)' }
-      : { bg: '#fff', fg: '#111', grid: 'rgba(0,0,0,.06)', cursor: 'rgba(255,214,0,.55)', cursorLine: '#b89600', sel: 'rgba(60,120,255,.22)', comp: 'rgba(0,0,0,.06)', axis: 'rgba(0,0,0,.10)', loading: 'rgba(0,0,0,.03)' };
-    requestRender();
-  }
-  darkMQ.addEventListener('change', updateTheme);
+  // サイト（_sass/main.scss）と同じ: 紙色の地に青一色
+  const BLUE = '#0500ff';
+  const theme = {
+    bg: '#fbfbf6', fg: BLUE, grid: 'rgba(5,0,255,.07)', cursor: 'rgba(5,0,255,.16)', cursorLine: BLUE,
+    sel: 'rgba(5,0,255,.10)', comp: 'rgba(5,0,255,.06)', axis: 'rgba(5,0,255,.18)', loading: 'rgba(5,0,255,.025)',
+  };
 
   // ===== フォント =====
   const measureCache = new Map(); // 100px での字幅
@@ -385,7 +411,6 @@
 
   function render() {
     renderQueued = false;
-    if (!theme) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = theme.bg;
     ctx.fillRect(0, 0, W, H);
@@ -443,9 +468,9 @@
     ctx.textBaseline = 'alphabetic';
     ctx.fillStyle = theme.fg;
     const baseOff = (ch - fontSize) / 2 + fontSize * baselineRatio;
-    for (let cy = cy0; cy <= cy1; cy++) {
+    for (const map of [src, protChunks]) for (let cy = cy0; cy <= cy1; cy++) {
       for (let cx = cx0; cx <= cx1; cx++) {
-        const c = src.get(cx + ',' + cy);
+        const c = map.get(cx + ',' + cy);
         if (!c || c.n === 0) continue;
         const bx = cx * CHUNK_W, by = cy * CHUNK_H;
         const ly0 = Math.max(0, ya - by), ly1 = Math.min(CHUNK_H - 1, yb - by);
@@ -455,6 +480,7 @@
           for (let lx = lx0; lx <= lx1; lx++) {
             const v = c.cells[ly * CHUNK_W + lx];
             if (!v || v === CONT) continue;
+            if (map !== protChunks && protAreas.length && isProtected(bx + lx, by + ly)) continue;
             drawGlyph(v, sx(bx + lx), py);
           }
         }
@@ -877,7 +903,7 @@
 
   // キャンバス以外を触っていないときは常に入力欄にフォーカスを戻す
   document.addEventListener('keydown', (e) => {
-    if (document.activeElement === document.body && menu.hidden && help.hidden && !e.ctrlKey && !e.metaKey && e.key.length === 1) focusInput();
+    if (document.activeElement === document.body && menu.hidden && !e.ctrlKey && !e.metaKey && e.key.length === 1) focusInput();
   });
 
   // ===== 年表（履歴の再生） =====
@@ -982,7 +1008,7 @@
         if (m) { placeCursor(+m[1], +m[2]); centerOn(cursor.x, cursor.y); }
         break;
       }
-      case 'origin': placeCursor(0, 0); centerOn(0, 0); break;
+      case 'origin': vx = HOME_VIEW.x; vy = HOME_VIEW.y; placeCursor(0, protBottom()); break;
       case 'link': {
         const url = `${location.origin}${location.pathname}#${cursor.x},${cursor.y}`;
         navigator.clipboard.writeText(url).then(() => toast('リンクをコピーしました'), () => prompt('リンク', url));
@@ -992,13 +1018,10 @@
       case 'grid': showGrid = !showGrid; prefs.grid = showGrid; savePrefs(); updateMenuLabels(); break;
       case 'zoomin': zoomAt(W / 2, H / 2, fontSize + 2); break;
       case 'zoomout': zoomAt(W / 2, H / 2, fontSize - 2); break;
-      case 'help': help.hidden = false; break;
-      case 'home': net.flush(); saveView(); location.href = '/'; break;
     }
-    if (menu.hidden && help.hidden) focusInput();
+    if (menu.hidden) focusInput();
     requestRender();
   });
-  help.querySelector('.close').addEventListener('click', () => { help.hidden = true; prefs.helped = true; savePrefs(); focusInput(); });
 
   // ===== トースト =====
   let toastTimer = 0;
@@ -1021,23 +1044,22 @@
   addEventListener('hashchange', jumpToHash);
 
   resize();
-  updateTheme();
   if (!jumpToHash()) {
     let v = null;
     try { v = JSON.parse(localStorage.getItem(KEY_VIEW)); } catch (_) { }
     if (v && Number.isFinite(v.vx)) {
       vx = v.vx; vy = v.vy; cursor.x = v.x | 0; cursor.y = v.y | 0; anchorX = Number.isFinite(v.a) ? v.a : cursor.x;
     } else {
-      vx = -4; vy = -3;
+      vx = HOME_VIEW.x; vy = HOME_VIEW.y;
     }
   }
-  if (!prefs.helped) help.hidden = false;
   if (document.fonts) {
     document.fonts.load(`16px "${FONT_NAME}"`, 'あア亜Aa|/\\_￣').then(() => {
       updateBaseline(); measureCache.clear(); requestRender();
     }).catch(() => { });
   }
   updateBaseline();
+  try { setProtected(JSON.parse(localStorage.getItem(KEY_PROT))); } catch (_) { }
   net.connect();
   focusInput();
   requestRender();
