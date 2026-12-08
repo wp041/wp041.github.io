@@ -335,7 +335,7 @@
   const ctx = canvas.getContext('2d');
   const ta = document.getElementById('tw-input');
   const hud = document.getElementById('tw-hud');
-  const menuBtn = document.getElementById('tw-menu-btn');
+  const menuCheck = document.getElementById('menu-btn-check');
   const menu = document.getElementById('tw-menu');
   const toastEl = document.getElementById('tw-toast');
   const tlBar = document.getElementById('tw-timeline');
@@ -485,6 +485,14 @@
           }
         }
       }
+    }
+
+    // 保護されたマス（書き換えできない所）は枠線で囲む
+    ctx.strokeStyle = theme.fg;
+    ctx.lineWidth = 1;
+    for (const a of protAreas) {
+      const px = Math.round(sx(a.x)) + 0.5, py = Math.round(sy(a.y)) + 0.5;
+      ctx.strokeRect(px - 4, py - 3, Math.round(a.w * cw) + 7, Math.round(a.h * ch) + 5);
     }
 
     // IME 変換中の文字列
@@ -738,7 +746,7 @@
       case 'Delete': if (sel) { clearSel(); sel = null; } else deleteHere(); break;
       case 'Tab': insertText('    ', 'type'); break;
       case 'Home': cursor.x = anchorX; normalizeCursor(); sel = null; ensureVisible(); break;
-      case 'Escape': sel = null; if (!menu.hidden) closeMenu(); break;
+      case 'Escape': sel = null; if (menuCheck.checked) closeMenu(); break;
       case 'PageUp': vy -= H / ch * 0.8; break;
       case 'PageDown': vy += H / ch * 0.8; break;
       default: return;
@@ -806,7 +814,7 @@
   let drag = null, pinch = null;
 
   canvas.addEventListener('pointerdown', (e) => {
-    if (!menu.hidden) closeMenu();
+    if (menuCheck.checked) closeMenu();
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     try { canvas.setPointerCapture(e.pointerId); } catch (_) { }
     if (pointers.size === 2) {
@@ -903,7 +911,7 @@
 
   // キャンバス以外を触っていないときは常に入力欄にフォーカスを戻す
   document.addEventListener('keydown', (e) => {
-    if (document.activeElement === document.body && menu.hidden && !e.ctrlKey && !e.metaKey && e.key.length === 1) focusInput();
+    if (document.activeElement === document.body && !menuCheck.checked && !e.ctrlKey && !e.metaKey && e.key.length === 1) focusInput();
   });
 
   // ===== 年表（履歴の再生） =====
@@ -989,18 +997,19 @@
   document.getElementById('tw-tl-close').addEventListener('click', closeTimeline);
 
   // ===== メニュー =====
-  function openMenu() { menu.hidden = false; updateMenuLabels(); }
-  function closeMenu() { menu.hidden = true; focusInput(); }
+  function closeMenu() { menuCheck.checked = false; focusInput(); }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menuCheck.checked) closeMenu(); });
   function updateMenuLabels() {
-    menu.querySelector('[data-act=grid]').textContent = (showGrid ? '✓ ' : '　') + 'グリッド表示';
+    menu.querySelector('[data-act=grid]').textContent = showGrid ? 'グリッドを消す' : 'グリッド表示';
   }
-  menuBtn.addEventListener('click', () => { if (menu.hidden) openMenu(); else closeMenu(); });
+  updateMenuLabels();
+  menuCheck.addEventListener('change', () => { if (!menuCheck.checked) focusInput(); });
 
   menu.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-act]');
     if (!b) return;
     const act = b.dataset.act;
-    if (act !== 'grid' && act !== 'zoomin' && act !== 'zoomout') menu.hidden = true;
+    if (act !== 'grid' && act !== 'zoomin' && act !== 'zoomout') menuCheck.checked = false;
     switch (act) {
       case 'goto': {
         const s = prompt('移動先の座標（x, y）', `${cursor.x}, ${cursor.y}`);
@@ -1019,7 +1028,7 @@
       case 'zoomin': zoomAt(W / 2, H / 2, fontSize + 2); break;
       case 'zoomout': zoomAt(W / 2, H / 2, fontSize - 2); break;
     }
-    if (menu.hidden) focusInput();
+    if (!menuCheck.checked) focusInput();
     requestRender();
   });
 

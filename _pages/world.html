@@ -34,20 +34,33 @@ sitemap: false
       background: transparent; color: transparent; caret-color: transparent; z-index: 1; pointer-events: none;
     }
     .tw-panel { position: fixed; z-index: 2; background: var(--paper); border: 1px solid var(--blue); }
-    /* 左下: 座標と人数（サイトの .credit と同じ置き方） */
-    #tw-hud { position: fixed; left: 0.5rem; bottom: 0.25rem; padding: 3px; z-index: 2; font-size: 0.7rem; font-weight: 300; user-select: none; pointer-events: none; font-variant-numeric: tabular-nums; }
+    /* 左下: クレジット（サイトの .credit と同じ） */
+    .credit { position: fixed; left: 0.5rem; bottom: 0.25rem; max-width: 80%; padding: 3px; padding-right: 3em; z-index: 2; font-size: 0.7rem; font-weight: 300; pointer-events: none; }
+    .credit a { color: var(--blue); pointer-events: auto; }
     /* 右下: ロゴ（サイトの .logo と同じ） */
     .logo img { height: 2em; position: fixed; right: 0.5rem; bottom: 0.5rem; z-index: 2; }
-    #tw-menu-btn { position: fixed; right: 0.5rem; top: 0.5rem; z-index: 3; padding: 3px; font-size: 0.9rem; }
-    #tw-menu { right: 0.5rem; top: 2.2rem; padding: 0.4rem 0; min-width: 14em; font-size: 0.9rem; }
-    #tw-menu button { display: block; width: 100%; padding: 0.35rem 0.8rem; text-align: left; line-height: 1.4; }
-    #tw-menu button:hover { background: rgba(5, 0, 255, 0.06); }
-    #tw-menu hr { border: none; border-top: 1px solid var(--blue); margin: 0.4rem 0; }
-    #tw-timeline { left: 50%; bottom: 3rem; transform: translateX(-50%); width: min(720px, calc(100vw - 24px)); box-sizing: border-box; padding: 6px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 0.8rem; }
+    /* 右上: バーガーボタン（サイトのスマホ表示 _sass/1-column.scss と同じ） */
+    #menu-btn-check { display: none; }
+    .menu-btn { position: fixed; top: 1rem; right: 1rem; display: flex; height: 2rem; width: 2rem; justify-content: center; align-items: center; z-index: 90; cursor: pointer; }
+    .menu-btn span, .menu-btn span::before, .menu-btn span::after { content: ''; display: block; height: 3px; width: 25px; border-radius: 3px; background-color: var(--blue); position: absolute; }
+    .menu-btn span::before { bottom: 8px; }
+    .menu-btn span::after { top: 8px; }
+    #menu-btn-check:checked ~ .menu-btn span { background-color: transparent; }
+    #menu-btn-check:checked ~ .menu-btn span::before { bottom: 0; transform: rotate(45deg); }
+    #menu-btn-check:checked ~ .menu-btn span::after { top: 0; transform: rotate(-45deg); }
+    .menu-content { width: 100%; height: 100%; position: fixed; top: 0; left: 100%; opacity: 0; z-index: 80; background-color: #f9f9f4; transition: opacity 0.5s; overflow: auto; }
+    #menu-btn-check:checked ~ .menu-content { left: 0; opacity: 1; }
+    .menu-content .nav { font-size: 0.9rem; text-align: right; padding: 100px 1rem 1rem; }
+    .menu-content .nav p { margin: 1em 0; }
+    .menu-content .nav a, .menu-content .nav button { color: var(--blue); text-decoration: underline; }
+    .menu-content .nav .gap { height: 1.5em; }
+    /* バーガーボタンの下: 座標と人数 */
+    #tw-hud { position: fixed; top: 3.4rem; right: 1rem; z-index: 85; font-size: 0.7rem; font-weight: 300; text-align: right; user-select: none; pointer-events: none; font-variant-numeric: tabular-nums; }
+    #tw-timeline { left: 50%; bottom: 4.2rem; transform: translateX(-50%); width: min(720px, calc(100vw - 24px)); box-sizing: border-box; padding: 6px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 0.8rem; }
     #tw-timeline button { width: 1.8em; height: 1.6em; border: 1px solid var(--blue); }
     #tw-tl-range { flex: 1; min-width: 160px; accent-color: var(--blue); }
     #tw-tl-date { white-space: nowrap; font-weight: 300; font-variant-numeric: tabular-nums; }
-    #tw-toast { left: 50%; bottom: 0.5rem; transform: translateX(-50%); padding: 3px 10px; font-size: 0.8rem; opacity: 0; transition: opacity .2s; pointer-events: none; }
+    #tw-toast { left: 50%; top: 1rem; transform: translateX(-50%); padding: 3px 10px; font-size: 0.8rem; opacity: 0; transition: opacity .2s; pointer-events: none; }
     #tw-toast.show { opacity: 1; }
     [hidden] { display: none !important; }
   </style>
@@ -57,21 +70,32 @@ sitemap: false
   <canvas id="tw-canvas"></canvas>
   <textarea id="tw-input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" wrap="off" aria-label="テキスト入力"></textarea>
 
-  <div id="tw-hud"></div>
+  <div class="credit">
+    ©2024–{{ site.time | date: "%Y" }} Oki Whitepaper. All Rights Reserved
+    <br>
+    Reproduction, reposting or modification of the content of this site is prohibited.
+    <br>
+    This board is inspired by <a href="https://www.yourworldoftext.com/" target="_blank" rel="noopener">Your World of Text</a>.
+  </div>
   <div class="logo"><a href="/"><img src="/assets/images/wp-logo.svg" alt="ロゴ（サイトのトップへ）"></a></div>
 
-  <button id="tw-menu-btn" type="button">メニュー</button>
-  <div id="tw-menu" class="tw-panel" hidden>
-    <button type="button" data-act="timeline">年表</button>
-    <hr>
-    <button type="button" data-act="goto">座標へ移動…</button>
-    <button type="button" data-act="origin">はじめの場所へ</button>
-    <button type="button" data-act="link">この場所のリンクをコピー</button>
-    <hr>
-    <button type="button" data-act="grid">グリッド表示</button>
-    <button type="button" data-act="zoomin">拡大</button>
-    <button type="button" data-act="zoomout">縮小</button>
+  <input type="checkbox" id="menu-btn-check">
+  <label for="menu-btn-check" class="menu-btn" aria-label="メニュー"><span></span></label>
+  <div class="menu-content" id="tw-menu">
+    <nav class="nav">
+      <p><button type="button" data-act="timeline">年表</button></p>
+      <p><button type="button" data-act="goto">座標へ移動…</button></p>
+      <p><button type="button" data-act="origin">はじめの場所へ</button></p>
+      <p><button type="button" data-act="link">この場所のリンクをコピー</button></p>
+      <p><button type="button" data-act="grid">グリッド表示</button></p>
+      <p><button type="button" data-act="zoomin">拡大</button> / <button type="button" data-act="zoomout">縮小</button></p>
+      <div class="gap"></div>
+      {% for item in site.data.navigation %}
+      <p><a href="{{ item.link }}"{% if page.url == item.link %} style="font-weight: 700;"{% endif %}>{{ item.name }}</a></p>
+      {% endfor %}
+    </nav>
   </div>
+  <div id="tw-hud"></div>
 
   <div id="tw-timeline" class="tw-panel" hidden>
     <button type="button" id="tw-tl-play" aria-label="再生">▶</button>
