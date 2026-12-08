@@ -106,10 +106,13 @@
   let protChunks = new Map();
   let protAreas = []; // [{ x, y, w, h, lines }]
   function isProtected(x, y) {
-    for (const a of protAreas) if (x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h) return true;
+    for (const a of protAreas) {
+      const p = a.pad || 0;
+      if (x >= a.x - p && x < a.x + a.w + p && y >= a.y - p && y < a.y + a.h + p) return true;
+    }
     return false;
   }
-  function protBottom() { return protAreas.reduce((m, a) => (a.x <= 0 && a.x + a.w > 0 ? Math.max(m, a.y + a.h + 1) : m), 0); }
+  function protBottom() { return protAreas.reduce((m, a) => (a.x <= 0 && a.x + a.w > 0 ? Math.max(m, a.y + a.h + (a.pad || 0) + 1) : m), 0); }
   function setProtected(areas) {
     protAreas = Array.isArray(areas) ? areas : [];
     protChunks = new Map();
@@ -491,8 +494,10 @@
     ctx.strokeStyle = theme.fg;
     ctx.lineWidth = 1;
     for (const a of protAreas) {
-      const px = Math.round(sx(a.x)) + 0.5, py = Math.round(sy(a.y)) + 0.5;
-      ctx.strokeRect(px - 4, py - 3, Math.round(a.w * cw) + 7, Math.round(a.h * ch) + 5);
+      const h = (a.pad || 0) / 2; // 周りの保護マスの真ん中に線を引く（書けるマスにはかからない）
+      const x0 = Math.round(sx(a.x - h)) + 0.5, y0 = Math.round(sy(a.y - h)) + 0.5;
+      const x1 = Math.round(sx(a.x + a.w + h)) - 0.5, y1 = Math.round(sy(a.y + a.h + h)) - 0.5;
+      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
     }
 
     // IME 変換中の文字列

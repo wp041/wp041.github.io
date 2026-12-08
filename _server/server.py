@@ -64,23 +64,33 @@ def char_width(ch):
     return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
 
 
-def make_area(x, y, lines):
+def make_area(x, y, lines, pad=1):
+    """文字の範囲は (x, y, w, h)。枠線を引くので、その周り pad マスも保護する"""
     w = max(sum(char_width(c) for c in line) for line in lines)
-    return {"x": x, "y": y, "w": w, "h": len(lines), "lines": lines}
+    return {"x": x, "y": y, "w": w, "h": len(lines), "pad": pad, "lines": lines}
+
+
+def area_rect(a):
+    p = a["pad"]
+    return a["x"] - p, a["y"] - p, a["x"] + a["w"] + p - 1, a["y"] + a["h"] + p - 1
 
 
 PROTECTED = [make_area(*README)]
 
 
 def is_protected(x, y):
-    return any(a["x"] <= x < a["x"] + a["w"] and a["y"] <= y < a["y"] + a["h"] for a in PROTECTED)
+    for a in PROTECTED:
+        x0, y0, x1, y1 = area_rect(a)
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return True
+    return False
 
 
 # 保護する前に書かれていたものは消す（履歴には残る）
 with db:
     for a in PROTECTED:
-        db.execute("DELETE FROM cells WHERE y BETWEEN ? AND ? AND x BETWEEN ? AND ?",
-                   (a["y"], a["y"] + a["h"] - 1, a["x"], a["x"] + a["w"] - 1))
+        x0, y0, x1, y1 = area_rect(a)
+        db.execute("DELETE FROM cells WHERE y BETWEEN ? AND ? AND x BETWEEN ? AND ?", (y0, y1, x0, x1))
 
 
 clients = set()
