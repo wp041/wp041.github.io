@@ -80,8 +80,15 @@ description: だれでも、どこにでも書ける匿名の掲示板。上か�
     #tw-tl-range { flex: 1; min-width: 160px; accent-color: var(--blue); }
     #tw-tl-date { white-space: nowrap; font-weight: 300; font-variant-numeric: tabular-nums; }
     /* 指で範囲を選んだときのボタンと、貼り付けの欄（年表のバーと同じ場所に出す） */
-    #tw-selbar, #tw-pastebox { left: 50%; bottom: var(--above-credit, calc(4.2rem + env(safe-area-inset-bottom))); transform: translateX(-50%); padding: 6px 12px; font-size: 0.8rem; white-space: nowrap; }
-    #tw-selbar button, #tw-pastebox button { text-decoration: underline; }
+    /* 座標へ移動: ボタンのすぐ下に出す入力欄。Enter で移動、Esc でやめる */
+    #tw-goto { display: block; margin: 3px 0 1px; pointer-events: auto; }
+    #tw-goto input { width: 12em; box-sizing: border-box; padding: 2px 5px; font: inherit; color: var(--blue); background: var(--paper); border: 1px solid var(--blue); border-radius: 0; text-align: right; outline: none; }
+    #tw-goto:not([hidden]) + br { display: none; } /* 出している間は、入力欄が改行の代わり */
+    #tw-linkbox input { width: min(60vw, 360px); box-sizing: border-box; padding: 3px 5px; font: 0.8rem "Noto Sans JP", sans-serif; color: var(--blue); background: var(--paper); border: 1px solid var(--blue); border-radius: 0; outline: none; }
+    @media (pointer: coarse) { #tw-goto input, #tw-linkbox input { font-size: 16px; } } /* iPhone で、選んだときに画面が拡大されないように */
+    #tw-linkbox { display: flex; gap: 10px; align-items: center; }
+    #tw-selbar, #tw-pastebox, #tw-linkbox { left: 50%; bottom: var(--above-credit, calc(4.2rem + env(safe-area-inset-bottom))); transform: translateX(-50%); padding: 6px 12px; font-size: 0.8rem; white-space: nowrap; }
+    #tw-selbar button, #tw-pastebox button, #tw-linkbox button { text-decoration: underline; }
     #tw-pastebox { display: flex; gap: 10px; align-items: center; }
     #tw-pastebox textarea { width: min(60vw, 320px); height: 3em; box-sizing: border-box; padding: 4px; font: 16px "Noto Sans JP", sans-serif; color: var(--blue); background: var(--paper); border: 1px solid var(--blue); border-radius: 0; resize: none; }
     #tw-pastebox textarea:focus { outline: none; } /* サイトの決まりどおり 1px の線だけにする */
@@ -122,6 +129,7 @@ description: だれでも、どこにでも書ける匿名の掲示板。上か�
     <button type="button" data-act="timeline">年表</button>
     <br>
     <button type="button" data-act="goto">座標へ移動…</button>
+    <form id="tw-goto" hidden><input id="tw-goto-input" type="text" enterkeyhint="go" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="x, y" aria-label="移動先の座標（x, y）"></form>
     <br>
     <button type="button" data-act="origin">はじめの場所へ</button>
     <br>
@@ -160,6 +168,12 @@ description: だれでも、どこにでも書ける匿名の掲示板。上か�
   <div id="tw-pastebox" class="tw-panel" hidden>
     <textarea id="tw-pastebox-input" placeholder="ここを長押しして「ペースト」" aria-label="貼り付ける文字"></textarea>
     <button type="button" data-act="pastebox-close">閉じる</button>
+  </div>
+
+  {% comment %} リンクをコピーできなかったときに出す: 選んであるので、そのままコピーしてもらう {% endcomment %}
+  <div id="tw-linkbox" class="tw-panel" hidden>
+    <input id="tw-linkbox-input" type="text" readonly aria-label="この場所のリンク">
+    <button type="button" data-act="linkbox-close">閉じる</button>
   </div>
 
   <div id="tw-toast" class="tw-panel"></div>
