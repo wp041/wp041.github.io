@@ -2,6 +2,8 @@
 layout: null
 permalink: /yourworldoftext/
 sitemap: false
+title: 掲示板（匿名）
+description: だれでも、どこにでも書ける匿名の掲示板。上から書けば消えます。ログは残り、振り返れます。
 ---
 <!DOCTYPE html>
 <html lang="ja">
@@ -10,7 +12,9 @@ sitemap: false
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="robots" content="noindex,nofollow">
-  <title>掲示板 | wp041のサイト</title>
+  <title>{{ page.title }} | wp041のサイト</title>
+  {% comment %} SNS に貼ったときのカード（OGP・Twitterカード）。ほかのページと同じく jekyll-seo-tag で出す {% endcomment %}
+  {% seo title=false %}
   <link rel="icon" href="/favicon.ico">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -108,8 +112,6 @@ sitemap: false
     <br>
     <button type="button" data-act="link">この場所のリンクをコピー</button>
     <br>
-    <br>
-    <button type="button" data-act="grid">グリッド表示</button>
     <br>
     <button type="button" data-act="zoomin">拡大</button> / <button type="button" data-act="zoomout">縮小</button>
   </div>
