@@ -1,0 +1,3 @@
+# シェルスクリプトは Windows で取り出しても LF のままにする（CRLF だと bash で動かない）
+*.sh text eol=lf
+_server/backup/world-backup text eol=lf
