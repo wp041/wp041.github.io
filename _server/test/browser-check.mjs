@@ -71,6 +71,18 @@ const run = {
     await cdp('Input.insertText', { text: 'テスト ｱｲｳ abc' });
     await sleep(800);
   },
+  async emoji() {
+    // 絵文字が青い単色で、全角（2マス）に収まるか。各行の後ろの | がそろえば幅が正しい
+    await open(url + (url.includes('?') ? '&' : '?') + 'server=ws://127.0.0.1:9/', { fontSize: 32 });
+    await mouse('mousePressed', 40, 300, { buttons: 0 }); await mouse('mouseReleased', 40, 300); await sleep(200);
+    const lines = ['💩😁✨⭐|', '❤☺⌚☀|', '❤️👍🏻👍👀|', 'あいうえ|', '★♡↑∀|', 'abcdefgh|'];
+    for (const l of lines) {
+      await cdp('Input.insertText', { text: l });
+      for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      await sleep(150);
+    }
+    await sleep(1500);
+  },
 };
 
 let failed = false;

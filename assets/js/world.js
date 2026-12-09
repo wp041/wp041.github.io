@@ -9,7 +9,9 @@
   const CHUNK_H = 16;
   const CONT = '\u0001'; // 全角文字の右半分のマスに入れる印
   const FONT_NAME = 'BIZ UDGothic';
-  const FONT_FAMILY = `"${FONT_NAME}", "MS Gothic", "ＭＳ ゴシック", "Osaka-Mono", monospace`;
+  // 絵文字は BIZ UDゴシックにないので、単色の Noto Emoji で描く（カラー絵文字にせず、文字と同じ青で塗る）
+  const EMOJI_FONT = 'Noto Emoji';
+  const FONT_FAMILY = `"${FONT_NAME}", "${EMOJI_FONT}", "MS Gothic", "ＭＳ ゴシック", "Osaka-Mono", monospace`;
   const MIN_FS = 6;
   const MAX_FS = 72;
   const DEFAULT_FS = 16;
@@ -43,13 +45,17 @@
       (cp >= 0x20000 && cp <= 0x3FFFD);
   }
 
+  // 絵文字は全角（2マス）。©®™ など昔からの記号（U+2190 より前）は半角のまま
+  const EMOJI_RE = /\p{Extended_Pictographic}/u;
+  function isEmoji(cp) { return cp >= 0x2190 && EMOJI_RE.test(String.fromCodePoint(cp)); }
+
   const widthCache = new Map();
   function gWidth(g) {
     let w = widthCache.get(g);
     if (w) return w;
     const cp = g.codePointAt(0);
     if (cp >= 0xFF61 && cp <= 0xFF9F) w = 1; // 半角カナ
-    else if (jisWide.has(String.fromCodePoint(cp)) || isWideRange(cp) || g.includes('️')) w = 2;
+    else if (jisWide.has(String.fromCodePoint(cp)) || isWideRange(cp) || g.includes('️') || isEmoji(cp)) w = 2;
     else w = 1;
     widthCache.set(g, w);
     return w;
@@ -386,9 +392,9 @@
     if (!fontPending || !document.fonts) { fontPending = ''; return; }
     const text = fontPending;
     fontPending = '';
-    document.fonts.load(`16px "${FONT_NAME}"`, text).then((faces) => {
-      if (faces.length) { measureCache.clear(); requestRender(); }
-    }).catch(() => { });
+    Promise.all([FONT_NAME, EMOJI_FONT].map((f) => document.fonts.load(`16px "${f}"`, text).catch(() => []))).then((r) => {
+      if (r.some((faces) => faces.length)) { measureCache.clear(); requestRender(); }
+    });
   }
   if (document.fonts) {
     document.fonts.addEventListener('loadingdone', () => { measureCache.clear(); requestRender(); });
@@ -520,6 +526,18 @@
   }
 
   function drawGlyph(g, x, baseline) {
+    const cp = g.codePointAt(0);
+    if (isEmoji(cp) && !jisWide.has(String.fromCodePoint(cp))) {
+      // 絵文字は単色の Noto Emoji で青く描く。U+FE0F があると Chrome がカラー絵文字にするので、描くときだけ外す
+      g = g.replace(/️/g, '');
+      const f = ctx.font;
+      ctx.font = `${fontSize}px "${EMOJI_FONT}", ${FONT_FAMILY}`;
+      requestGlyph(g);
+      const w = gWidth(g) * cw, m = ctx.measureText(g).width;
+      ctx.fillText(g, x + Math.max(0, (w - m) / 2), baseline, w);
+      ctx.font = f;
+      return;
+    }
     requestGlyph(g);
     const w = gWidth(g) * cw;
     const m = measure(g) * fontSize;
