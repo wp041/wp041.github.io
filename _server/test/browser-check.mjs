@@ -107,6 +107,14 @@ async function waitRow(page, x, y, text, ms = 8000) {
 }
 // マス (x, y) の画面上の位置
 const screenOf = (page, x, y) => page.evaluate(([x, y]) => window.__board.screenOf(x, y), [x, y]);
+// マス (0, 0) の左上が、画面の点（デバイスピクセル）の境目にあるか。ずれていると文字がぼやける
+async function expectSnapped(page, when) {
+  const off = await page.evaluate(() => {
+    const a = window.__board.screenOf(0, 0), b = window.__board.screenOf(1, 1), k = devicePixelRatio;
+    return [(a.x - (b.x - a.x) / 2) * k, (a.y - (b.y - a.y) / 2) * k].map((v) => Math.abs(v - Math.round(v)));
+  });
+  expect(off.every((d) => d < 1e-6), `${when}、表示位置が画面の点の境目にそろっていない（ずれ ${off.map((d) => d.toFixed(3)).join(', ')} 点）`);
+}
 
 // ===== 指の操作 =====
 // Chromium は本物のタッチを送れる。WebKit はページの中でタッチ・ポインターのイベントを作って送る
@@ -225,11 +233,15 @@ const SCENARIOS = {
   async drag(t) {
     const page = await openBoard(t, { server: OFFLINE, prefs: { fontSize: 24 } });
     const before = await state(page);
-    await dragBy(t, page, 300, 400, -200, -120, { holdMs: 200 });
+    await dragBy(t, page, 300, 400, -200.4, -120.6, { holdMs: 200 });
     await sleep(200);
     const after = await state(page);
     expect(Math.abs(after.vx - before.vx - 200 / 12) < 1.5 && Math.abs(after.vy - before.vy - 120 / 27) < 1.5,
       `ドラッグで画面が動かない（${before.vx.toFixed(1)},${before.vy.toFixed(1)} → ${after.vx.toFixed(1)},${after.vy.toFixed(1)}）`);
+    // 動かしたあとも、真ん中に合わせたあとも、文字がくっきり描かれる位置にある（そろえる処理がないと、スマホ・タブレットの画面で失敗する）
+    await expectSnapped(page, 'ドラッグのあと');
+    await page.evaluate(() => window.__board.goto(10, 10));
+    await expectSnapped(page, '真ん中に合わせたあと');
     return page;
   },
   type: {
@@ -251,13 +263,36 @@ const SCENARIOS = {
       const page = await openBoard(t, { prefs: { fontSize: 32 } });
       await placeAt(t, page, spot);
       // 各行の後ろの | の位置で、字幅（絵文字は全角）を確かめる。♡ は Shift_JIS にないので半角
-      const lines = [['💩😁✨⭐|', 8], ['❤☺⌚☀|', 8], ['❤️👍🏻👍👀|', 8], ['あいうえ|', 8], ['★♡↑∀|', 7], ['abcdefgh|', 8]];
+      // キーキャップ（1️⃣ #️⃣）と国旗（🇯🇵 🇺🇸）も全角1文字
+      const lines = [['💩😁✨⭐|', 8], ['❤☺⌚☀|', 8], ['❤️👍🏻👍👀|', 8], ['1️⃣🇯🇵#️⃣🇺🇸|', 8], ['あいうえ|', 8], ['★♡↑∀|', 7], ['abcdefgh|', 8]];
       for (const [l] of lines) { await page.keyboard.insertText(l); await page.keyboard.press('Enter'); await sleep(80); }
       await sleep(1500);
       for (const [i, [l, col]] of lines.entries()) {
         const v = await page.evaluate(([x, y]) => window.__board.cellAt(x, y), [spot.x + col, spot.y + i]);
         expect(v === '|', `「${l}」の | が ${col} マス目にない`);
       }
+      const flag = await page.evaluate(([x, y]) => window.__board.cellAt(x, y), [spot.x + 2, spot.y + 3]);
+      expect(flag === '🇯🇵', `国旗が1マスに入っていない（${flag}）`);
+      // サーバーにも保存された（別のタブで開いても見える）
+      const other = await openBoard(t, { spot });
+      await waitRow(other, spot.x, spot.y + 3, '1️⃣🇯🇵#️⃣🇺🇸|');
+      // 絵文字の行（上の4行）に、青以外の色（カラー絵文字）がないか。文字が描き終わるのを待ってから数える。
+      // Firefox は国旗だけ、指定した単色のフォントを使わずカラーで描く（Firefox の決まり）ので、国旗の行は見ない
+      await sleep(1500);
+      const rows = t.profile.engine === firefox ? 2 : 3;
+      const colored = await page.evaluate(([x, y, rows]) => {
+        const c = document.getElementById('tw-canvas'), k = devicePixelRatio;
+        const a = window.__board.screenOf(x, y), b = window.__board.screenOf(x + 8, y + rows);
+        const d = c.getContext('2d').getImageData(Math.round((a.x - 8) * k), Math.round((a.y - 20) * k), Math.round((b.x - a.x + 16) * k), Math.round((b.y - a.y + 40) * k)).data;
+        let n = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          const [r, g, bl] = [d[i], d[i + 1], d[i + 2]];
+          if (Math.abs(r - 251) + Math.abs(g - 251) + Math.abs(bl - 246) < 40) continue; // 地の色
+          if (bl + 20 < Math.max(r, g) || Math.abs(r - g) > 40) n++;
+        }
+        return n;
+      }, [spot.x, spot.y, rows]);
+      expect(colored < 20, `絵文字がカラーで描かれている（青以外の点が ${colored} 個）`);
       return page;
     },
   },
@@ -466,6 +501,101 @@ const SCENARIOS = {
       await a.keyboard.insertText(token);
       await waitRow(b, spot.x, spot.y, token);
       return b;
+    },
+  },
+  goto: {
+    on: ['chromium-desktop', 'webkit-iphone', 'firefox-desktop'],
+    async run(t) {
+      const page = await openBoard(t, { server: OFFLINE });
+      await press(t, page, '[data-act=goto]');
+      expect(await page.isVisible('#tw-goto-input'), '「座標へ移動…」で入力欄が出ない');
+      await page.fill('#tw-goto-input', 'あいう');
+      await page.press('#tw-goto-input', 'Enter');
+      await sleep(150);
+      expect(await page.isVisible('#tw-goto-input') && /x, y/.test(await page.textContent('#tw-toast')), '座標でない文字を入れたら、入力欄を残して形を知らせる');
+      // 全角・日本語の書き方も
+      for (const [text, x, y] of [['１２，ー３４', 12, -34], ['-5 7', -5, 7], ['1234, -567', 1234, -567]]) {
+        if (!(await page.isVisible('#tw-goto-input'))) await press(t, page, '[data-act=goto]');
+        await page.fill('#tw-goto-input', text);
+        if (x === 1234) await t.shot(page, 'input');
+        await page.press('#tw-goto-input', 'Enter');
+        await sleep(200);
+        const c = (await state(page)).cursor;
+        expect(c.x === x && c.y === y, `「${text}」で ${x}, ${y} へ移動しない（${JSON.stringify(c)}）`);
+      }
+      const s = await state(page);
+      expect(!(await page.isVisible('#tw-goto-input')), '移動したあとも入力欄が残っている');
+      if (!t.profile.touch) expect(s.active === 'tw-input', '移動したあと、すぐに打てない（入力欄に戻っていない）');
+      // Esc でやめる
+      await press(t, page, '[data-act=goto]');
+      await page.press('#tw-goto-input', 'Escape');
+      await sleep(100);
+      expect(!(await page.isVisible('#tw-goto-input')), 'Esc で入力欄が閉じない');
+      return page;
+    },
+  },
+  protected: {
+    on: ['chromium-desktop'],
+    writes: true, // 書けないはずだが、念のため本番では動かさない
+    async run(t) {
+      const page = await openBoard(t); // 書けない範囲はサーバーから届く
+      await page.waitForFunction(() => window.__board.cellAt(0, 0) === '掲', null, { timeout: 5000 });
+      // 説明文の上をクリックして打つ
+      const p = await screenOf(page, 3, 2);
+      await page.mouse.click(p.x, p.y);
+      await page.keyboard.insertText('x');
+      await sleep(100);
+      const msg = await page.textContent('#tw-toast');
+      expect(/書けません/.test(msg) && await page.evaluate(() => document.getElementById('tw-toast').classList.contains('show')), `説明文の上で打っても知らせない（${msg}）`);
+      return page;
+    },
+  },
+  link: {
+    on: ['chromium-desktop', 'webkit-iphone'],
+    async run(t) {
+      const touch = t.profile.touch;
+      const ctx = await t.newContext(touch ? {} : { permissions: ['clipboard-read', 'clipboard-write'] });
+      // スマホは共有メニューを出すので、navigator.share を記録だけするものに差し替える
+      if (touch) await ctx.addInitScript(() => { window.__shared = []; navigator.share = (d) => { window.__shared.push(d); return Promise.resolve(); }; });
+      const page = await openBoard(t, { server: OFFLINE, ctx });
+      await page.evaluate(() => window.__board.goto(500, 300));
+      const label = (await page.textContent('[data-act=link]')).trim();
+      await press(t, page, '[data-act=link]');
+      await sleep(200);
+      let url;
+      if (touch) {
+        expect(label === 'この場所のリンクを送る…', `スマホのボタンの名前が「送る」になっていない（${label}）`);
+        const shared = await page.evaluate(() => window.__shared);
+        expect(shared.length === 1, 'スマホで共有メニューが出ない');
+        url = shared[0] && shared[0].url;
+        // 共有メニューを閉じただけ（AbortError）なら何も出さない。出せなかったときは、リンクを画面に出す
+        await page.evaluate(() => { navigator.share = () => Promise.reject(new DOMException('閉じた', 'AbortError')); });
+        await press(t, page, '[data-act=link]');
+        await sleep(200);
+        expect(!(await page.isVisible('#tw-linkbox')), '共有メニューを閉じただけなのに、リンクの欄が出た');
+        await page.evaluate(() => { navigator.share = () => Promise.reject(new DOMException('出せない', 'NotAllowedError')); });
+        await press(t, page, '[data-act=link]');
+        await sleep(200);
+        expect(await page.isVisible('#tw-linkbox') && (await page.inputValue('#tw-linkbox-input')) === url, '共有メニューを出せなかったとき、リンクを画面に出さない');
+        await t.shot(page, 'linkbox');
+        await press(t, page, '[data-act=linkbox-close]');
+        await sleep(100);
+        expect(!(await page.isVisible('#tw-linkbox')), '「閉じる」でリンクの欄が閉じない');
+      } else {
+        expect(label === 'この場所のリンクをコピー', `ボタンの名前（${label}）`);
+        if (await page.evaluate(() => window.isSecureContext)) url = await page.evaluate(() => navigator.clipboard.readText());
+        else {
+          // http のページ（LAN の試し用ページ）では、テストからクリップボードを読めない。コピーしたと知らせたか、リンクを画面に出したかを見る
+          const msg = await page.textContent('#tw-toast'), shown = await page.isVisible('#tw-linkbox');
+          expect(/コピーしました/.test(msg) || shown, `コピーしたとも知らせず、リンクも出さない（${msg}）`);
+          url = shown ? await page.inputValue('#tw-linkbox-input') : null;
+        }
+      }
+      if (url !== null) {
+        const m = /#(-?\d+),(-?\d+)$/.exec(url || '');
+        expect(m && Math.abs(+m[1] - 500) <= 1 && Math.abs(+m[2] - 300) <= 1, `リンクが見ている場所を指していない（${url}）`);
+      }
+      return page;
     },
   },
   'timeline-area': {

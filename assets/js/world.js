@@ -56,7 +56,7 @@
     if (w) return w;
     const cp = g.codePointAt(0);
     if (cp >= 0xFF61 && cp <= 0xFF9F) w = 1; // 半角カナ
-    else if (jisWide.has(String.fromCodePoint(cp)) || isWideRange(cp) || g.includes('\uFE0F') || isEmoji(cp)) w = 2;
+    else if (jisWide.has(String.fromCodePoint(cp)) || isWideRange(cp) || g.includes('\uFE0F') || g.includes('\u20E3') || isEmoji(cp)) w = 2;
     else w = 1;
     widthCache.set(g, w);
     return w;
@@ -64,17 +64,21 @@
 
   // 結合文字・異体字セレクタ・ZWJ は前の文字にくっつける（半角カナの濁点は独立した1マス）
   const MARK_RE = /\p{M}/u;
+  // 国旗は地域指示記号（🇦〜🇿）2つで1文字
+  function isRegional(cp) { return cp >= 0x1F1E6 && cp <= 0x1F1FF; }
   function splitGraphemes(str) {
     const out = [];
-    let prevZWJ = false;
+    let prevZWJ = false, riOpen = false; // riOpen: 直前が、まだ対になっていない地域指示記号
     for (const ch of str) {
       const cp = ch.codePointAt(0);
+      const ri = isRegional(cp);
       const attach = out.length > 0 && (prevZWJ || cp === 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) ||
-        (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0020 && cp <= 0xE007F) ||
+        (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0020 && cp <= 0xE007F) || (ri && riOpen) ||
         (MARK_RE.test(ch) && cp !== 0xFF9E && cp !== 0xFF9F));
       if (attach) out[out.length - 1] += ch;
       else out.push(ch);
       prevZWJ = cp === 0x200D;
+      riOpen = ri && !riOpen;
     }
     return out;
   }
@@ -140,8 +144,14 @@
 
   let tx = null; // 記録中の取り消し単位
   // 自分の書き込み: 画面に反映してサーバーに送る
+  let protWarnAt = -Infinity; // 最後に知らせた時刻（ページを開いてすぐでも知らせる）
   function rawSet(x, y, v) {
-    if (isProtected(x, y)) return;
+    if (isProtected(x, y)) {
+      // 説明文の上には書けない。打っても何も起きないと戸惑うので知らせる（3秒に1回まで）
+      const now = performance.now();
+      if (now - protWarnAt > 3000) { protWarnAt = now; toast('ここ（説明文の上）には書けません', 2000); }
+      return;
+    }
     const old = setIn(chunks, x, y, v);
     if (old === null) return;
     if (tx) tx.changes.push([x, y, old, v]);
@@ -489,6 +499,11 @@
     requestRender();
   }
   addEventListener('resize', () => { resize(); updateKeyboard(); });
+  // 画面の細かさ（devicePixelRatio）が変わったら描き直す（ウィンドウを細かさの違うモニターへ動かしたときなど。大きさは同じなので resize は来ない）
+  (function watchDpr() {
+    const mq = matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    if (mq.addEventListener) mq.addEventListener('change', () => { resize(); watchDpr(); }, { once: true });
+  })();
 
   // 年表のバー・選択のボタン・貼り付けの欄を、左下のクレジットのすぐ上に出す（クレジットの高さは画面の幅で変わる）。
   // スマホのキーボードが開いているときは、キーボードのすぐ上に出す
@@ -567,8 +582,9 @@
     const src = tl ? tl.chunks : chunks;
     const x0 = Math.floor(vx), y0 = Math.floor(vy);
     const cols = Math.ceil(W / cw) + 2, rows = Math.ceil(H / ch) + 2;
-    const sx = (x) => (x - vx) * cw;
-    const sy = (y) => (y - vy) * ch;
+    const [ox, oy] = viewPx();
+    const sx = (x) => x * cw - ox;
+    const sy = (y) => y * ch - oy;
     const xa = x0 - 1, xb = x0 + cols, ya = y0, yb = y0 + rows;
     const cx0 = Math.floor(xa / CHUNK_W), cx1 = Math.floor(xb / CHUNK_W);
     const cy0 = Math.floor(ya / CHUNK_H), cy1 = Math.floor(yb / CHUNK_H);
@@ -672,9 +688,11 @@
 
   function drawGlyph(g, x, baseline) {
     const cp = g.codePointAt(0);
-    if (isEmoji(cp) && !jisWide.has(String.fromCodePoint(cp))) {
-      // 絵文字は単色の Noto Emoji で青く描く。U+FE0F があると Chrome がカラー絵文字にするので、描くときだけ外す
-      g = g.replace(/\uFE0F/g, '');
+    // 絵文字・国旗・キーキャップ（1️⃣ = 1 + U+FE0F + U+20E3）
+    if ((isEmoji(cp) && !jisWide.has(String.fromCodePoint(cp))) || isRegional(cp) || g.includes('\u20E3')) {
+      // 単色の Noto Emoji で青く描く。U+FE0F（絵文字として表示する印）と肌の色（U+1F3FB〜1F3FF）があると、
+      // ブラウザがカラー絵文字にするので、描くときだけ外す（単色では肌の色は出せない）
+      g = g.replace(/[\uFE0F\u{1F3FB}-\u{1F3FF}]/gu, '');
       const f = ctx.font;
       ctx.font = `${fontSize}px "${EMOJI_FONT}", ${FONT_FAMILY}`;
       requestGlyph(g);
@@ -698,7 +716,8 @@
 
   // IME の変換候補がカーソルの位置に出るよう、見えない入力欄を動かす
   function placeInput() {
-    const x = (cursor.x - vx) * cw, y = (cursor.y - vy) * ch;
+    const [ox, oy] = viewPx();
+    const x = cursor.x * cw - ox, y = cursor.y * ch - oy;
     // 指で使う端末は、入力欄を画面の上のほうに置く（下にあると、iPhone がキーボードの上に見せようとして画面ごと動かすため）
     const maxY = TOUCH_UI ? Math.max(0, H * 0.3) : H - ch;
     ta.style.transform = `translate(${Math.round(clamp(x, 0, W - 4))}px, ${Math.round(clamp(y, 0, maxY))}px)`;
@@ -906,8 +925,12 @@
   function saveViewSoon() { clearTimeout(viewTimer); viewTimer = setTimeout(saveView, 800); }
   addEventListener('pagehide', saveView);
 
+  // 表示位置（画面の左上に来る盤面の位置 vx, vy）を px にしたもの。画面の点（デバイスピクセル）の境目にそろえる
+  // （ドラッグが中途半端な位置で止まっても、文字がぼやけないように）。描くのも、触った位置からマスを求めるのも、これを使う
+  function viewPx() { return [Math.round(vx * cw * dpr) / dpr, Math.round(vy * ch * dpr) / dpr]; }
   function cellFromScreen(px, py) {
-    return { x: Math.floor(vx + px / cw), y: Math.floor(vy + py / ch) };
+    const [ox, oy] = viewPx();
+    return { x: Math.floor((px + ox) / cw), y: Math.floor((py + oy) / ch) };
   }
 
   // ===== キーボード・IME =====
@@ -1351,20 +1374,24 @@
     const act = b.dataset.act;
     if (act !== 'zoomin' && act !== 'zoomout') menuCheck.checked = false;
     switch (act) {
-      case 'goto': {
-        const s = prompt('移動先の座標（x, y）', `${cursor.x}, ${cursor.y}`);
-        const m = s && s.match(/(-?\d+)\D+(-?\d+)/);
-        if (m) { placeCursor(+m[1], +m[2]); centerOn(cursor.x, cursor.y); }
-        break;
-      }
+      case 'goto': openGoto(); return;
       case 'origin': goHome(); placeCursor(0, protBottom()); break;
       case 'link': {
         // いま画面の真ん中に見えている場所（開くとそこが真ん中に来る）
         const mx = Math.floor(vx + W / cw / 2), my = Math.floor(vy + H / ch / 2);
         const url = `${location.origin}${location.pathname}#${mx},${my}`;
-        copyText(url).then(() => toast('リンクをコピーしました'), () => prompt('リンク', url));
+        // スマホ・タブレットは共有メニュー（LINE・メッセージ・コピーなどを選べる）。パソコンはコピー
+        if (SHARE) {
+          // 共有メニューを閉じただけ（AbortError）なら何もしない。出せなかったときは、リンクを画面に出す
+          navigator.share({ title: document.title, url }).catch((e) => {
+            if (!e || e.name !== 'AbortError') showLink(url, '共有メニューを出せなかったので、下のリンクをコピーしてください');
+          });
+          break;
+        }
+        copyText(url).then(() => toast('リンクをコピーしました'), () => showLink(url, 'コピーできなかったので、下のリンクをコピーしてください'));
         break;
       }
+      case 'linkbox-close': linkBox.hidden = true; break;
       case 'timeline': openTimeline(); break;
       case 'zoomin': zoomAt(W / 2, H / 2, fontSize + 2); break;
       case 'zoomout': zoomAt(W / 2, H / 2, fontSize - 2); break;
@@ -1399,6 +1426,49 @@
     t.remove();
     if (had === ta) focusInput();
     return ok ? Promise.resolve() : Promise.reject(new Error('copy'));
+  }
+
+  // 座標へ移動: 「座標へ移動…」の下に入力欄を出す。Enter で移動、Esc か外を触るとやめる
+  const gotoForm = document.getElementById('tw-goto');
+  const gotoInput = document.getElementById('tw-goto-input');
+  function openGoto() {
+    gotoForm.hidden = false;
+    gotoInput.value = `${cursor.x}, ${cursor.y}`;
+    gotoInput.focus();
+    gotoInput.select();
+  }
+  function closeGoto(back) {
+    if (gotoForm.hidden) return;
+    gotoForm.hidden = true;
+    if (back) refocus();
+  }
+  gotoForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    // 全角の数字・記号も受け付ける。マイナスは「−」「ー」なども
+    const v = gotoInput.value.normalize('NFKC').replace(/[\u2010-\u2015\u2212\u30FC\uFF70]/g, '-');
+    const m = v.match(/(-?\d+)[^\d-]+(-?\d+)/);
+    if (!m) { toast('「x, y」の形で入れてください（例: 120, -45）', 2500); return; }
+    placeCursor(+m[1], +m[2]);
+    centerOn(cursor.x, cursor.y);
+    saveViewSoon();
+    requestRender();
+    if (TOUCH_UI) gotoInput.blur(); // キーボードを閉じる
+    closeGoto(true);
+  });
+  gotoInput.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); closeGoto(true); } });
+  gotoInput.addEventListener('blur', () => setTimeout(() => closeGoto(false), 0));
+
+  // 場所のリンク: スマホ・タブレットは共有メニュー、パソコンはコピー。コピーできないときは、選んだ状態で見せる
+  const SHARE = TOUCH_UI && !!navigator.share;
+  const linkBox = document.getElementById('tw-linkbox');
+  const linkInput = document.getElementById('tw-linkbox-input');
+  if (SHARE) document.querySelector('[data-act=link]').textContent = 'この場所のリンクを送る…';
+  function showLink(url, msg) {
+    linkBox.hidden = false;
+    linkInput.value = url;
+    linkInput.focus();
+    linkInput.select();
+    toast(msg, 3000);
   }
 
   // 指で選んだ範囲のコピー・切り取り（パソコンは Ctrl+C / Ctrl+X）
@@ -1480,7 +1550,7 @@
         return s;
       },
       goto(x, y) { placeCursor(x, y); centerOn(x, y); requestRender(); },
-      screenOf(x, y) { return { x: (x - vx + 0.5) * cw, y: (y - vy + 0.5) * ch }; },
+      screenOf(x, y) { const [ox, oy] = viewPx(); return { x: (x + 0.5) * cw - ox, y: (y + 0.5) * ch - oy }; },
     };
   }
 
