@@ -1,0 +1,1089 @@
+// world — みんなで書ける無限テキストキャンバス（Your World of Text 風、日本語・AA対応）
+// 1マス = 半角1文字。全角（Shift_JIS の2バイト文字や CJK）は2マスを使う（MS ゴシックと同じ字幅の決まり）
+// 内容は自宅サーバー（_server/server.py）に WebSocket で保存・同期する。書き込みはすべて履歴に残り、年表で再生できる
+(() => {
+  'use strict';
+
+  // ===== 設定 =====
+  const CHUNK_W = 32;
+  const CHUNK_H = 16;
+  const CONT = '\u0001'; // 全角文字の右半分のマスに入れる印
+  const FONT_NAME = 'BIZ UDGothic';
+  const FONT_FAMILY = `"${FONT_NAME}", "MS Gothic", "ＭＳ ゴシック", "Osaka-Mono", monospace`;
+  const MIN_FS = 6;
+  const MAX_FS = 72;
+  const DEFAULT_FS = 16;
+  // 公開サイトからは Cloudflare Tunnel 経由、手元（LAN）で開いたときは自宅サーバーへ直接
+  const WS_URL = new URLSearchParams(location.search).get('server') ||
+    (location.protocol === 'https:' ? 'wss://world.okiko.cc/' : 'ws://192.168.10.14:8095/');
+  const KEY_VIEW = 'tw:board:view';
+  const KEY_PREFS = 'tw:prefs';
+  const KEY_PROT = 'tw:board:protected';
+
+  // ===== 字幅 =====
+  // Shift_JIS（Windows-31J）の2バイト文字は全角。MS ゴシック / BIZ UDゴシックの字幅と一致する
+  const jisWide = new Set();
+  (() => {
+    const bytes = [];
+    for (let a = 0x81; a <= 0xEF; a++) {
+      if (a > 0x9F && a < 0xE0) continue;
+      for (let b = 0x40; b <= 0xFC; b++) if (b !== 0x7F) bytes.push(a, b);
+    }
+    try {
+      const s = new TextDecoder('shift_jis').decode(new Uint8Array(bytes));
+      for (const ch of s) if (ch.codePointAt(0) >= 0x80 && ch !== '�') jisWide.add(ch);
+    } catch (_) { /* shift_jis 非対応ならレンジ判定だけ */ }
+  })();
+
+  function isWideRange(cp) {
+    return (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0x303E) || (cp >= 0x3041 && cp <= 0x33FF) ||
+      (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xA000 && cp <= 0xA4CF) ||
+      (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F) ||
+      (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F000 && cp <= 0x1FAFF) ||
+      (cp >= 0x20000 && cp <= 0x3FFFD);
+  }
+
+  const widthCache = new Map();
+  function gWidth(g) {
+    let w = widthCache.get(g);
+    if (w) return w;
+    const cp = g.codePointAt(0);
+    if (cp >= 0xFF61 && cp <= 0xFF9F) w = 1; // 半角カナ
+    else if (jisWide.has(String.fromCodePoint(cp)) || isWideRange(cp) || g.includes('️')) w = 2;
+    else w = 1;
+    widthCache.set(g, w);
+    return w;
+  }
+
+  // 結合文字・異体字セレクタ・ZWJ は前の文字にくっつける（半角カナの濁点は独立した1マス）
+  const MARK_RE = /\p{M}/u;
+  function splitGraphemes(str) {
+    const out = [];
+    let prevZWJ = false;
+    for (const ch of str) {
+      const cp = ch.codePointAt(0);
+      const attach = out.length > 0 && (prevZWJ || cp === 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) ||
+        (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0020 && cp <= 0xE007F) ||
+        (MARK_RE.test(ch) && cp !== 0xFF9E && cp !== 0xFF9F));
+      if (attach) out[out.length - 1] += ch;
+      else out.push(ch);
+      prevZWJ = cp === 0x200D;
+    }
+    return out;
+  }
+
+  // ===== マス目のデータ =====
+  // Map<"cx,cy", { cells: string[], n }>。いまの状態（chunks）と年表の再生用（tl.chunks）で同じ形を使う
+  function newChunk() { return { cells: new Array(CHUNK_W * CHUNK_H).fill(''), n: 0 }; }
+
+  function getIn(map, x, y) {
+    const cx = Math.floor(x / CHUNK_W), cy = Math.floor(y / CHUNK_H);
+    const c = map.get(cx + ',' + cy);
+    return c ? c.cells[(y - cy * CHUNK_H) * CHUNK_W + (x - cx * CHUNK_W)] : '';
+  }
+
+  // 戻り値: 変わる前の値（変わらなければ null）
+  function setIn(map, x, y, v) {
+    const cx = Math.floor(x / CHUNK_W), cy = Math.floor(y / CHUNK_H);
+    const k = cx + ',' + cy;
+    let c = map.get(k);
+    if (!c) {
+      if (v === '') return null;
+      c = newChunk();
+      map.set(k, c);
+    }
+    const i = (y - cy * CHUNK_H) * CHUNK_W + (x - cx * CHUNK_W);
+    const old = c.cells[i];
+    if (old === v) return null;
+    c.cells[i] = v;
+    c.n += (v !== '') - (old !== '');
+    return old;
+  }
+
+  const chunks = new Map();
+  // 保護された範囲（説明文など）。サーバーが決めて送ってくる。だれも書き換えられない
+  let protChunks = new Map();
+  let protAreas = []; // [{ x, y, w, h, lines }]
+  function isProtected(x, y) {
+    for (const a of protAreas) {
+      const p = a.pad || 0;
+      if (x >= a.x - p && x < a.x + a.w + p && y >= a.y - p && y < a.y + a.h + p) return true;
+    }
+    return false;
+  }
+  function protBottom() { return protAreas.reduce((m, a) => (a.x <= 0 && a.x + a.w > 0 ? Math.max(m, a.y + a.h + (a.pad || 0) + 1) : m), 0); }
+  function setProtected(areas) {
+    protAreas = Array.isArray(areas) ? areas : [];
+    protChunks = new Map();
+    for (const a of protAreas) {
+      a.lines.forEach((line, i) => {
+        let x = a.x;
+        for (const g of splitGraphemes(line)) {
+          const w = gWidth(g);
+          if (g !== ' ') { setIn(protChunks, x, a.y + i, g); if (w === 2) setIn(protChunks, x + 1, a.y + i, CONT); }
+          x += w;
+        }
+      });
+    }
+    try { localStorage.setItem(KEY_PROT, JSON.stringify(protAreas)); } catch (_) { }
+    if (isProtected(cursor.x, cursor.y)) placeCursor(0, protBottom()); // 説明文の上にカーソルがあったら下へ
+    requestRender();
+  }
+  function cellAt(x, y) { return getIn(protChunks, x, y) || getIn(chunks, x, y); }
+
+  let tx = null; // 記録中の取り消し単位
+  // 自分の書き込み: 画面に反映してサーバーに送る
+  function rawSet(x, y, v) {
+    if (isProtected(x, y)) return;
+    const old = setIn(chunks, x, y, v);
+    if (old === null) return;
+    if (tx) tx.changes.push([x, y, old, v]);
+    net.queue(x, y, v);
+  }
+
+  // (x,y) を占めている文字をまるごと消す（全角の片割れなら相方も）
+  function clearAt(x, y) {
+    const v = cellAt(x, y);
+    if (v === CONT) {
+      rawSet(x, y, '');
+      const head = cellAt(x - 1, y);
+      if (head && head !== CONT) rawSet(x - 1, y, '');
+    } else if (v) {
+      rawSet(x, y, '');
+      if (cellAt(x + 1, y) === CONT) rawSet(x + 1, y, '');
+    }
+  }
+
+  function putChar(x, y, g) {
+    const w = gWidth(g);
+    for (let i = 0; i < w; i++) clearAt(x + i, y);
+    if (g !== ' ') {
+      rawSet(x, y, g);
+      if (w === 2) rawSet(x + 1, y, CONT);
+    }
+    return w;
+  }
+
+  // ===== 通信 =====
+  const net = (() => {
+    let ws = null;
+    let online = false;
+    let people = 0;
+    let retry = 0;
+    let outbox = []; // 送る前の書き込み [x, y, v]
+    let sendTimer = 0;
+    const loaded = new Set(); // 中身を受け取ったチャンク
+    const requested = new Set(); // 問い合わせ中のチャンク
+    const pendingLocal = new Map(); // 問い合わせ中のチャンクに自分が書いたもの（届いた中身の上に書き直す）
+    let histCb = null;
+
+    function connect() {
+      try { ws = new WebSocket(WS_URL); } catch (_) { scheduleReconnect(); return; }
+      ws.onopen = () => {
+        online = true;
+        retry = 0;
+        requested.clear();
+        loaded.clear(); // つながり直したら見えている所を取り直す
+        flush();
+        requestRender();
+      };
+      ws.onclose = () => {
+        online = false;
+        ws = null;
+        if (histCb) { histCb(null); histCb = null; }
+        scheduleReconnect();
+        requestRender();
+      };
+      ws.onerror = () => { };
+      ws.onmessage = (ev) => {
+        let m;
+        try { m = JSON.parse(ev.data); } catch (_) { return; }
+        if (m.t === 'c') {
+          for (const k in m.c) {
+            const c = newChunk();
+            for (const [i, v] of m.c[k]) { if (i >= 0 && i < c.cells.length && v) { c.cells[i] = v; c.n++; } }
+            chunks.set(k, c);
+            requested.delete(k);
+            loaded.add(k);
+            const mine = pendingLocal.get(k);
+            if (mine) { for (const [x, y, v] of mine) setIn(chunks, x, y, v); pendingLocal.delete(k); }
+          }
+          requestRender();
+        } else if (m.t === 'w') {
+          for (const [x, y, v] of m.e) setIn(chunks, x, y, v);
+          if (tl) tl.addLive(m.ts, m.e);
+          requestRender();
+        } else if (m.t === 'p') {
+          setProtected(m.areas);
+        } else if (m.t === 'n') {
+          people = m.n;
+          requestRender();
+        } else if (m.t === 'h') {
+          if (histCb) histCb(m);
+        } else if (m.t === 'slow') {
+          toast('書き込みが速すぎるので、一部が保存されませんでした', 4000);
+        }
+      };
+    }
+
+    function scheduleReconnect() {
+      const ms = Math.min(15000, 500 * 2 ** retry++);
+      setTimeout(connect, ms);
+    }
+
+    function send(obj) {
+      if (ws && ws.readyState === 1) { ws.send(JSON.stringify(obj)); return true; }
+      return false;
+    }
+
+    function queue(x, y, v) {
+      outbox.push([x, y, v]);
+      const k = Math.floor(x / CHUNK_W) + ',' + Math.floor(y / CHUNK_H);
+      if (!loaded.has(k)) {
+        if (!pendingLocal.has(k)) pendingLocal.set(k, []);
+        pendingLocal.get(k).push([x, y, v]);
+      }
+      if (!sendTimer) sendTimer = setTimeout(flush, 40);
+    }
+
+    function flush() {
+      clearTimeout(sendTimer);
+      sendTimer = 0;
+      if (!outbox.length) return;
+      // 同じマスへの書き込みは最後のものだけ送る
+      const last = new Map();
+      for (const e of outbox) last.set(e[0] + ',' + e[1], e);
+      const list = [...last.values()];
+      for (let i = 0; i < list.length; i += 3000) {
+        if (!send({ t: 'w', e: list.slice(i, i + 3000) })) return; // つながっていなければ溜めておく
+      }
+      outbox = [];
+    }
+
+    // 見えている範囲（＋周り1チャンク）を問い合わせる
+    function want(cx0, cy0, cx1, cy1) {
+      if (!online) return;
+      const need = [];
+      for (let cy = cy0 - 1; cy <= cy1 + 1; cy++) {
+        for (let cx = cx0 - 1; cx <= cx1 + 1; cx++) {
+          const k = cx + ',' + cy;
+          if (!loaded.has(k) && !requested.has(k)) { requested.add(k); need.push(k); }
+        }
+      }
+      for (let i = 0; i < need.length; i += 200) send({ t: 'get', c: need.slice(i, i + 200) });
+      // 遠くに行ったチャンクは捨てる（メモリ節約）
+      if (loaded.size > 4000) {
+        for (const k of loaded) {
+          const [cx, cy] = k.split(',').map(Number);
+          if (cx < cx0 - 8 || cx > cx1 + 8 || cy < cy0 - 8 || cy > cy1 + 8) { loaded.delete(k); chunks.delete(k); }
+        }
+      }
+    }
+
+    // 履歴をすべて取ってくる
+    function history(onPage) {
+      return new Promise((resolve, reject) => {
+        const all = [];
+        let after = 0;
+        histCb = (m) => {
+          if (!m) { reject(new Error('切断されました')); return; }
+          for (const e of m.e) all.push(e);
+          if (m.e.length) after = m.e[m.e.length - 1][0];
+          onPage(all.length);
+          if (m.more) send({ t: 'h', after });
+          else { histCb = null; resolve(all); }
+        };
+        if (!send({ t: 'h', after: 0 })) { histCb = null; reject(new Error('サーバーにつながっていません')); }
+      });
+    }
+
+    addEventListener('pagehide', flush);
+    return {
+      connect, queue, flush, want, history,
+      get online() { return online; },
+      get people() { return people; },
+      isLoaded: (k) => loaded.has(k),
+    };
+  })();
+
+  // ===== 設定・表示状態 =====
+  let prefs = {};
+  try { prefs = JSON.parse(localStorage.getItem(KEY_PREFS)) || {}; } catch (_) { }
+  function savePrefs() { try { localStorage.setItem(KEY_PREFS, JSON.stringify(prefs)); } catch (_) { } }
+
+  let zoomF = clamp(+prefs.fontSize || DEFAULT_FS, MIN_FS, MAX_FS);
+  let fontSize, cw, ch;
+  function updateMetrics() {
+    fontSize = clamp(Math.round(zoomF / 2) * 2, MIN_FS, MAX_FS); // 偶数にしてマス幅を整数pxに
+    cw = fontSize / 2;
+    ch = Math.round(fontSize * 1.125);
+  }
+  updateMetrics();
+  let showGrid = !!prefs.grid;
+
+  let vx = 0, vy = 0; // 画面左上のマス座標（小数）
+  const cursor = { x: 0, y: 0 };
+  let anchorX = 0; // Enter で戻る列
+  let sel = null; // { ax, ay, bx, by }
+  let comp = ''; // IME 変換中の文字列
+  let composing = false;
+  let focused = false;
+  let tl = null; // 年表モードのときの状態
+
+  function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
+
+  // ===== DOM =====
+  const canvas = document.getElementById('tw-canvas');
+  const ctx = canvas.getContext('2d');
+  const ta = document.getElementById('tw-input');
+  const hud = document.getElementById('tw-hud');
+  const menuCheck = document.getElementById('menu-btn-check');
+  const menu = document.getElementById('tw-menu');
+  const toastEl = document.getElementById('tw-toast');
+  const tlBar = document.getElementById('tw-timeline');
+  const tlRange = document.getElementById('tw-tl-range');
+  const tlPlay = document.getElementById('tw-tl-play');
+  const tlDate = document.getElementById('tw-tl-date');
+  let W = 0, H = 0, dpr = 1;
+
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    requestRender();
+  }
+  addEventListener('resize', resize);
+
+  // サイト（_sass/main.scss）と同じ: 紙色の地に青一色
+  const BLUE = '#0500ff';
+  const theme = {
+    bg: '#fbfbf6', fg: BLUE, grid: 'rgba(5,0,255,.07)', cursor: 'rgba(5,0,255,.16)', cursorLine: BLUE,
+    sel: 'rgba(5,0,255,.10)', comp: 'rgba(5,0,255,.06)', axis: 'rgba(5,0,255,.18)', loading: 'rgba(5,0,255,.025)',
+  };
+
+  // ===== フォント =====
+  const measureCache = new Map(); // 100px での字幅
+  const mctx = document.createElement('canvas').getContext('2d');
+  function measure(g) {
+    let m = measureCache.get(g);
+    if (m === undefined) {
+      mctx.font = `100px ${FONT_FAMILY}`;
+      m = mctx.measureText(g).width / 100;
+      measureCache.set(g, m);
+    }
+    return m;
+  }
+  // Google Fonts の BIZ UDゴシックは unicode-range で分割配信なので、使う文字を明示的に読み込ませる
+  const fontRequested = new Set();
+  let fontPending = '';
+  function requestGlyph(g) {
+    if (fontRequested.has(g)) return;
+    fontRequested.add(g);
+    fontPending += g;
+  }
+  function flushFontLoad() {
+    if (!fontPending || !document.fonts) { fontPending = ''; return; }
+    const text = fontPending;
+    fontPending = '';
+    document.fonts.load(`16px "${FONT_NAME}"`, text).then((faces) => {
+      if (faces.length) { measureCache.clear(); requestRender(); }
+    }).catch(() => { });
+  }
+  if (document.fonts) {
+    document.fonts.addEventListener('loadingdone', () => { measureCache.clear(); requestRender(); });
+  }
+
+  let baselineRatio = 0.88;
+  function updateBaseline() {
+    mctx.font = `100px ${FONT_FAMILY}`;
+    const m = mctx.measureText('あ');
+    if (m.fontBoundingBoxAscent) {
+      const asc = m.fontBoundingBoxAscent / 100, desc = m.fontBoundingBoxDescent / 100;
+      baselineRatio = asc / (asc + desc);
+    }
+  }
+
+  // ===== 描画 =====
+  let renderQueued = false;
+  function requestRender() {
+    if (!renderQueued) { renderQueued = true; requestAnimationFrame(render); }
+  }
+
+  function render() {
+    renderQueued = false;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = theme.bg;
+    ctx.fillRect(0, 0, W, H);
+
+    const src = tl ? tl.chunks : chunks;
+    const x0 = Math.floor(vx), y0 = Math.floor(vy);
+    const cols = Math.ceil(W / cw) + 2, rows = Math.ceil(H / ch) + 2;
+    const sx = (x) => (x - vx) * cw;
+    const sy = (y) => (y - vy) * ch;
+    const xa = x0 - 1, xb = x0 + cols, ya = y0, yb = y0 + rows;
+    const cx0 = Math.floor(xa / CHUNK_W), cx1 = Math.floor(xb / CHUNK_W);
+    const cy0 = Math.floor(ya / CHUNK_H), cy1 = Math.floor(yb / CHUNK_H);
+    if (!tl) net.want(cx0, cy0, cx1, cy1);
+
+    // まだ届いていないチャンクはうっすら塗る
+    if (!tl) {
+      ctx.fillStyle = theme.loading;
+      for (let cy = cy0; cy <= cy1; cy++) for (let cx = cx0; cx <= cx1; cx++) {
+        if (!net.isLoaded(cx + ',' + cy)) ctx.fillRect(sx(cx * CHUNK_W), sy(cy * CHUNK_H), CHUNK_W * cw, CHUNK_H * ch);
+      }
+    }
+
+    // グリッド
+    if (showGrid) {
+      ctx.fillStyle = theme.grid;
+      for (let c = 0; c < cols; c++) ctx.fillRect(Math.round(sx(x0 + c)), 0, 1, H);
+      for (let r = 0; r < rows; r++) ctx.fillRect(0, Math.round(sy(y0 + r)), W, 1);
+    }
+    // 原点の目印
+    ctx.fillStyle = theme.axis;
+    ctx.fillRect(Math.round(sx(0)) - 1, Math.round(sy(0)), 1, ch);
+
+    // 選択範囲
+    if (sel && !tl) {
+      const s = normSel();
+      ctx.fillStyle = theme.sel;
+      ctx.fillRect(sx(s.x0), sy(s.y0), (s.x1 - s.x0 + 1) * cw, (s.y1 - s.y0 + 1) * ch);
+    }
+
+    // カーソル
+    if (!comp && !tl) {
+      const cwid = curWidth();
+      if (focused) {
+        ctx.fillStyle = theme.cursor;
+        ctx.fillRect(sx(cursor.x), sy(cursor.y), cwid * cw, ch);
+      } else {
+        ctx.strokeStyle = theme.cursorLine;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sx(cursor.x) + 0.5, sy(cursor.y) + 0.5, cwid * cw - 1, ch - 1);
+      }
+    }
+
+    // 文字
+    ctx.font = `${fontSize}px ${FONT_FAMILY}`;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = theme.fg;
+    const baseOff = (ch - fontSize) / 2 + fontSize * baselineRatio;
+    for (const map of [src, protChunks]) for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const c = map.get(cx + ',' + cy);
+        if (!c || c.n === 0) continue;
+        const bx = cx * CHUNK_W, by = cy * CHUNK_H;
+        const ly0 = Math.max(0, ya - by), ly1 = Math.min(CHUNK_H - 1, yb - by);
+        const lx0 = Math.max(0, xa - bx), lx1 = Math.min(CHUNK_W - 1, xb - bx);
+        for (let ly = ly0; ly <= ly1; ly++) {
+          const py = sy(by + ly) + baseOff;
+          for (let lx = lx0; lx <= lx1; lx++) {
+            const v = c.cells[ly * CHUNK_W + lx];
+            if (!v || v === CONT) continue;
+            if (map !== protChunks && protAreas.length && isProtected(bx + lx, by + ly)) continue;
+            drawGlyph(v, sx(bx + lx), py);
+          }
+        }
+      }
+    }
+
+    // 保護されたマス（書き換えできない所）は枠線で囲む
+    ctx.strokeStyle = theme.fg;
+    ctx.lineWidth = 1;
+    for (const a of protAreas) {
+      const h = (a.pad || 0) / 2; // 周りの保護マスの真ん中に線を引く（書けるマスにはかからない）
+      const x0 = Math.round(sx(a.x - h)) + 0.5, y0 = Math.round(sy(a.y - h)) + 0.5;
+      const x1 = Math.round(sx(a.x + a.w + h)) - 0.5, y1 = Math.round(sy(a.y + a.h + h)) - 0.5;
+      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    // IME 変換中の文字列
+    if (comp) {
+      const gs = splitGraphemes(comp);
+      let w = 0;
+      for (const g of gs) w += gWidth(g);
+      const px = sx(cursor.x), py = sy(cursor.y);
+      ctx.fillStyle = theme.bg;
+      ctx.fillRect(px, py, w * cw, ch);
+      ctx.fillStyle = theme.comp;
+      ctx.fillRect(px, py, w * cw, ch);
+      ctx.fillStyle = theme.fg;
+      let x = px;
+      for (const g of gs) { drawGlyph(g, x, py + baseOff); x += gWidth(g) * cw; }
+      ctx.fillRect(px, py + ch - 2, w * cw, 1);
+    }
+
+    flushFontLoad();
+    placeInput();
+    updateHud();
+  }
+
+  function drawGlyph(g, x, baseline) {
+    requestGlyph(g);
+    const w = gWidth(g) * cw;
+    const m = measure(g) * fontSize;
+    if (Math.abs(m - w) < 0.5) ctx.fillText(g, x, baseline);
+    else if (m > w) ctx.fillText(g, x, baseline, w); // はみ出す字（フォールバックの絵文字など）は押し込む
+    else ctx.fillText(g, x + (w - m) / 2, baseline); // 細い字は真ん中に
+  }
+
+  function curWidth() {
+    const v = cellAt(cursor.x, cursor.y);
+    return v && v !== CONT ? gWidth(v) : 1;
+  }
+
+  // IME の変換候補がカーソルの位置に出るよう、見えない入力欄を動かす
+  function placeInput() {
+    const x = (cursor.x - vx) * cw, y = (cursor.y - vy) * ch;
+    ta.style.transform = `translate(${Math.round(clamp(x, 0, W - 4))}px, ${Math.round(clamp(y, 0, H - ch))}px)`;
+    ta.style.height = ch + 'px';
+  }
+
+  let hudText = '';
+  function updateHud() {
+    let t = `${cursor.x}, ${cursor.y}`;
+    if (sel && !tl) { const s = normSel(); t += `  選択 ${s.x1 - s.x0 + 1}×${s.y1 - s.y0 + 1}`; }
+    t += net.online ? `  ·  ● ${net.people}人` : '  ·  ○ 接続中…';
+    if (t !== hudText) { hud.textContent = t; hudText = t; }
+  }
+
+  // ===== 取り消し（自分の書き込みだけ。戻した結果もふつうの書き込みとして送られる） =====
+  const undoStack = [], redoStack = [];
+  let lastKind = '', lastTime = 0;
+  function begin(kind) {
+    const now = performance.now();
+    if (kind === 'type' && lastKind === 'type' && now - lastTime < 1000 && undoStack.length) {
+      tx = undoStack.pop();
+    } else {
+      tx = { changes: [], before: { x: cursor.x, y: cursor.y, a: anchorX } };
+    }
+    lastKind = kind;
+    lastTime = now;
+  }
+  function commit() {
+    if (tx && tx.changes.length) {
+      tx.after = { x: cursor.x, y: cursor.y, a: anchorX };
+      undoStack.push(tx);
+      if (undoStack.length > 1000) undoStack.shift();
+      redoStack.length = 0;
+    }
+    tx = null;
+  }
+  function breakMerge() { lastKind = ''; }
+  function applyTx(t, forward) {
+    const list = forward ? t.changes : t.changes.slice().reverse();
+    for (const [x, y, o, n] of list) rawSet(x, y, forward ? n : o);
+    const c = forward ? t.after : t.before;
+    cursor.x = c.x; cursor.y = c.y; anchorX = c.a;
+    breakMerge();
+    sel = null;
+    ensureVisible();
+    requestRender();
+  }
+  function undo() { const t = undoStack.pop(); if (t) { applyTx(t, false); redoStack.push(t); } }
+  function redo() { const t = redoStack.pop(); if (t) { applyTx(t, true); undoStack.push(t); } }
+
+  // ===== 編集 =====
+  function insertText(text, kind) {
+    if (tl) return;
+    text = text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ');
+    begin(kind);
+    // 貼り付けは2行目以降も貼り始めた列にそろえる（AAが崩れないように）
+    const lineStart = kind === 'paste' ? cursor.x : anchorX;
+    text.split('\n').forEach((line, i) => {
+      if (i > 0) { cursor.y++; cursor.x = lineStart; }
+      for (const g of splitGraphemes(line)) {
+        const cp = g.codePointAt(0);
+        if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || cp === 0x200B || cp === 0xFEFF) continue;
+        cursor.x += putChar(cursor.x, cursor.y, g);
+      }
+    });
+    commit();
+    sel = null;
+    ensureVisible();
+    requestRender();
+  }
+
+  function backspace() {
+    let nx = cursor.x - 1;
+    if (cellAt(nx, cursor.y) === CONT) nx--;
+    begin('del');
+    cursor.x = nx;
+    clearAt(nx, cursor.y);
+    commit();
+    breakMerge();
+  }
+
+  function deleteHere() {
+    begin('del');
+    clearAt(cursor.x, cursor.y);
+    commit();
+    breakMerge();
+  }
+
+  function normSel() {
+    return {
+      x0: Math.min(sel.ax, sel.bx), x1: Math.max(sel.ax, sel.bx),
+      y0: Math.min(sel.ay, sel.by), y1: Math.max(sel.ay, sel.by),
+    };
+  }
+
+  function selText() {
+    const s = normSel();
+    const lines = [];
+    for (let y = s.y0; y <= s.y1; y++) {
+      let line = '';
+      for (let x = s.x0; x <= s.x1; x++) {
+        const v = cellAt(x, y);
+        if (v === CONT) { if (x === s.x0) line += ' '; continue; } // 左端で全角が切れたら空白で埋める
+        line += v || ' ';
+      }
+      lines.push(line.replace(/ +$/, ''));
+    }
+    return lines.join('\n');
+  }
+
+  function clearSel() {
+    const s = normSel();
+    begin('del');
+    for (let y = s.y0; y <= s.y1; y++) for (let x = s.x0; x <= s.x1; x++) clearAt(x, y);
+    commit();
+    breakMerge();
+  }
+
+  // ===== カーソル・表示位置 =====
+  function normalizeCursor() {
+    if (cellAt(cursor.x, cursor.y) === CONT) cursor.x--;
+  }
+
+  function placeCursor(x, y) {
+    cursor.x = x; cursor.y = y;
+    normalizeCursor();
+    anchorX = cursor.x;
+    breakMerge();
+  }
+
+  function ensureVisible() {
+    const m = 2;
+    const cols = W / cw, rows = H / ch;
+    if (cursor.x < vx + m) vx = cursor.x - m;
+    else if (cursor.x + 2 > vx + cols - m) vx = cursor.x + 2 - cols + m;
+    if (cursor.y < vy + 1) vy = cursor.y - 1;
+    else if (cursor.y + 1 > vy + rows - 2) vy = cursor.y + 1 - rows + 2;
+  }
+
+  // はじめの場所: 説明文が左上に見える位置。狭い画面（スマホ）では右上の操作の文字と重ならないよう、その下から
+  function goHome() {
+    vx = -3;
+    vy = -3;
+    if (W < 700) {
+      const side = document.getElementById('tw-side').getBoundingClientRect();
+      vy = -Math.ceil((side.bottom + 8) / ch) - 1;
+    }
+  }
+
+  function centerOn(x, y) {
+    vx = x - W / cw / 2;
+    vy = y - H / ch / 2;
+  }
+
+  function zoomAt(px, py, newZ) {
+    const wx = vx + px / cw, wy = vy + py / ch;
+    zoomF = clamp(newZ, MIN_FS, MAX_FS);
+    const before = fontSize;
+    updateMetrics();
+    vx = wx - px / cw;
+    vy = wy - py / ch;
+    if (fontSize !== before) { prefs.fontSize = fontSize; savePrefsSoon(); }
+    requestRender();
+  }
+  let prefsTimer = 0;
+  function savePrefsSoon() { clearTimeout(prefsTimer); prefsTimer = setTimeout(savePrefs, 500); }
+
+  function saveView() {
+    try { localStorage.setItem(KEY_VIEW, JSON.stringify({ vx, vy, x: cursor.x, y: cursor.y, a: anchorX })); } catch (_) { }
+  }
+  let viewTimer = 0;
+  function saveViewSoon() { clearTimeout(viewTimer); viewTimer = setTimeout(saveView, 800); }
+  addEventListener('pagehide', saveView);
+
+  function cellFromScreen(px, py) {
+    return { x: Math.floor(vx + px / cw), y: Math.floor(vy + py / ch) };
+  }
+
+  // ===== キーボード・IME =====
+  function moveCursor(dx, dy, extend) {
+    if (extend && !sel) sel = { ax: cursor.x, ay: cursor.y, bx: cursor.x, by: cursor.y };
+    if (dx > 0) cursor.x += curWidth();
+    else if (dx < 0) { cursor.x--; normalizeCursor(); }
+    cursor.y += dy;
+    if (dy) normalizeCursor();
+    if (extend) { sel.bx = cursor.x; sel.by = cursor.y; }
+    else sel = null;
+    if (dx && !extend) anchorX = cursor.x; // 上下移動では Enter の戻り列を変えない
+    breakMerge();
+    ensureVisible();
+  }
+
+  ta.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (tl) {
+      if (e.key === 'Escape') closeTimeline();
+      else if (e.key === ' ') tl.toggle();
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        tl.seek(tl.idx + (e.key === 'ArrowLeft' ? -1 : 1) * Math.max(1, Math.round(tl.edits.length / 200)));
+      } else if (!mod) return;
+      e.preventDefault();
+      return;
+    }
+    if (mod) {
+      const k = e.key.toLowerCase();
+      if (k === 'z' && !e.shiftKey) { undo(); e.preventDefault(); }
+      else if (k === 'y' || (k === 'z' && e.shiftKey)) { redo(); e.preventDefault(); }
+      else if (k === '=' || k === '+' || k === ';') { zoomAt(W / 2, H / 2, fontSize + 2); e.preventDefault(); }
+      else if (k === '-') { zoomAt(W / 2, H / 2, fontSize - 2); e.preventDefault(); }
+      else if (k === '0') { zoomAt(W / 2, H / 2, DEFAULT_FS); e.preventDefault(); }
+      else if (k === 'a') e.preventDefault();
+      // c / x / v は copy / cut / paste イベントで処理する
+      return;
+    }
+    switch (e.key) {
+      case 'ArrowLeft': moveCursor(-1, 0, e.shiftKey); break;
+      case 'ArrowRight': moveCursor(1, 0, e.shiftKey); break;
+      case 'ArrowUp': moveCursor(0, -1, e.shiftKey); break;
+      case 'ArrowDown': moveCursor(0, 1, e.shiftKey); break;
+      case 'Enter': cursor.y++; cursor.x = anchorX; normalizeCursor(); sel = null; breakMerge(); ensureVisible(); break;
+      case 'Backspace': if (sel) { clearSel(); sel = null; } else backspace(); ensureVisible(); break;
+      case 'Delete': if (sel) { clearSel(); sel = null; } else deleteHere(); break;
+      case 'Tab': insertText('    ', 'type'); break;
+      case 'Home': cursor.x = anchorX; normalizeCursor(); sel = null; ensureVisible(); break;
+      case 'Escape': sel = null; if (menuCheck.checked) closeMenu(); break;
+      case 'PageUp': vy -= H / ch * 0.8; break;
+      case 'PageDown': vy += H / ch * 0.8; break;
+      default: return;
+    }
+    e.preventDefault();
+    saveViewSoon();
+    requestRender();
+  });
+
+  function flushInput() {
+    const v = ta.value;
+    ta.value = '';
+    if (v) insertText(v, 'type');
+  }
+  ta.addEventListener('input', (e) => {
+    if (e.isComposing || composing) return;
+    flushInput();
+  });
+  ta.addEventListener('compositionstart', () => { composing = true; comp = ''; sel = null; requestRender(); });
+  ta.addEventListener('compositionupdate', (e) => { comp = tl ? '' : (e.data || ''); requestRender(); });
+  ta.addEventListener('compositionend', () => {
+    composing = false;
+    comp = '';
+    flushInput();
+    requestRender();
+  });
+  // スマホのキーボードは BS が keydown で来ないことがある
+  ta.addEventListener('beforeinput', (e) => {
+    if (composing || e.isComposing || tl) return;
+    if (e.inputType === 'deleteContentBackward' && ta.value === '') { e.preventDefault(); backspace(); requestRender(); }
+    else if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') {
+      e.preventDefault(); cursor.y++; cursor.x = anchorX; normalizeCursor(); ensureVisible(); requestRender();
+    }
+  });
+
+  ta.addEventListener('copy', (e) => {
+    if (!sel || tl) return;
+    e.clipboardData.setData('text/plain', selText());
+    e.preventDefault();
+    toast('コピーしました');
+  });
+  ta.addEventListener('cut', (e) => {
+    if (!sel || tl) return;
+    e.clipboardData.setData('text/plain', selText());
+    e.preventDefault();
+    clearSel();
+    sel = null;
+    requestRender();
+  });
+  ta.addEventListener('paste', (e) => {
+    const t = e.clipboardData.getData('text/plain');
+    e.preventDefault();
+    if (!t || tl) return;
+    if (sel) { const s = normSel(); placeCursor(s.x0, s.y0); }
+    insertText(t, 'paste');
+    breakMerge();
+  });
+
+  ta.addEventListener('focus', () => { focused = true; requestRender(); });
+  ta.addEventListener('blur', () => { focused = false; composing = false; comp = ''; requestRender(); });
+  function focusInput() { ta.focus({ preventScroll: true }); }
+
+  // ===== マウス・タッチ =====
+  const pointers = new Map();
+  let drag = null, pinch = null;
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (menuCheck.checked) closeMenu();
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) { }
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, z: zoomF, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+      drag = null;
+      return;
+    }
+    if (pointers.size > 2) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const mode = e.shiftKey && !tl ? 'select' : 'pan';
+    drag = { sx: e.clientX, sy: e.clientY, lx: e.clientX, ly: e.clientY, moved: false, mode };
+    if (mode === 'select') {
+      const c = cellFromScreen(e.clientX, e.clientY);
+      if (sel) { sel.bx = c.x; sel.by = c.y; } // 既存の選択を伸ばす
+      else sel = { ax: c.x, ay: c.y, bx: c.x, by: c.y };
+      requestRender();
+    }
+    e.preventDefault();
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && pointers.size >= 2) {
+      const [a, b] = [...pointers.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+      vx -= (cx - pinch.cx) / cw;
+      vy -= (cy - pinch.cy) / ch;
+      pinch.cx = cx; pinch.cy = cy;
+      zoomAt(cx, cy, pinch.z * d / pinch.d);
+      return;
+    }
+    if (!drag) return;
+    if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 4) {
+      drag.moved = true;
+      if (drag.mode === 'pan') canvas.classList.add('panning');
+    }
+    if (!drag.moved) return;
+    if (drag.mode === 'pan') {
+      vx -= (e.clientX - drag.lx) / cw;
+      vy -= (e.clientY - drag.ly) / ch;
+    } else {
+      const c = cellFromScreen(e.clientX, e.clientY);
+      sel.bx = c.x; sel.by = c.y;
+    }
+    drag.lx = e.clientX; drag.ly = e.clientY;
+    requestRender();
+  });
+
+  function endPointer(e) {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.delete(e.pointerId);
+    canvas.classList.remove('panning');
+    if (pinch) {
+      if (pointers.size < 2) pinch = null;
+      drag = null;
+      saveViewSoon();
+      return;
+    }
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (e.type === 'pointerup' && !d.moved && !tl) {
+      const c = cellFromScreen(e.clientX, e.clientY);
+      if (d.mode === 'pan') { sel = null; placeCursor(c.x, c.y); }
+      else if (sel && sel.ax === sel.bx && sel.ay === sel.by) { sel = null; placeCursor(c.x, c.y); }
+    } else if (d.mode === 'select' && sel) {
+      cursor.x = sel.bx; cursor.y = sel.by;
+    }
+    focusInput();
+    saveViewSoon();
+    requestRender();
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? H : 1;
+    if (e.ctrlKey || e.metaKey) {
+      zoomAt(e.clientX, e.clientY, zoomF * Math.exp(-e.deltaY * unit * 0.0025));
+      return;
+    }
+    let dx = e.deltaX * unit, dy = e.deltaY * unit;
+    if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+    vx += dx / cw;
+    vy += dy / ch;
+    saveViewSoon();
+    requestRender();
+  }, { passive: false });
+
+  // キャンバス以外を触っていないときは常に入力欄にフォーカスを戻す
+  document.addEventListener('keydown', (e) => {
+    if (document.activeElement === document.body && !menuCheck.checked && !e.ctrlKey && !e.metaKey && e.key.length === 1) focusInput();
+  });
+
+  // ===== 年表（履歴の再生） =====
+  function fmtDate(ts) {
+    const d = new Date(ts);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  async function openTimeline() {
+    if (tl) return;
+    sel = null;
+    tlBar.hidden = false;
+    tlRange.disabled = true;
+    tlPlay.disabled = true;
+    tlDate.textContent = '履歴を読み込み中…';
+    let edits;
+    try {
+      edits = await net.history((n) => { tlDate.textContent = `履歴を読み込み中… ${n.toLocaleString()} 件`; });
+    } catch (err) {
+      tlDate.textContent = '読み込めませんでした: ' + err.message;
+      return;
+    }
+    // edits: [id, ts, x, y, v]
+    tl = {
+      edits,
+      chunks: new Map(),
+      applied: 0, // tl.chunks に反映済みの件数
+      idx: edits.length, // 表示している時点（この件数まで反映した状態）
+      playing: false,
+      seek(n) {
+        n = clamp(Math.round(n), 0, this.edits.length);
+        if (n < this.applied) { this.chunks = new Map(); this.applied = 0; }
+        for (let i = this.applied; i < n; i++) { const e = this.edits[i]; setIn(this.chunks, e[2], e[3], e[4]); }
+        this.applied = n;
+        this.idx = n;
+        tlRange.max = this.edits.length;
+        tlRange.value = n;
+        tlDate.textContent = this.edits.length === 0 ? 'まだ何も書かれていません'
+          : n === 0 ? `はじまり（${fmtDate(this.edits[0][1])}〜）`
+            : `${fmtDate(this.edits[n - 1][1])}  ·  ${n.toLocaleString()} / ${this.edits.length.toLocaleString()}`;
+        requestRender();
+      },
+      toggle() {
+        if (this.playing) { this.playing = false; tlPlay.textContent = '▶'; return; }
+        if (this.idx >= this.edits.length) this.seek(0);
+        this.playing = true;
+        tlPlay.textContent = '❚❚';
+        const step = Math.max(1, Math.ceil(this.edits.length / (20 * 60))); // 全体を約20秒で
+        const tick = () => {
+          if (!this.playing || tl !== this) return;
+          this.seek(this.idx + step);
+          if (this.idx >= this.edits.length) { this.playing = false; tlPlay.textContent = '▶'; return; }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      },
+      // 見ている間に届いた書き込みも年表の最後に足す
+      addLive(ts, cells) {
+        const atEnd = this.idx === this.edits.length;
+        for (const [x, y, v] of cells) this.edits.push([0, ts, x, y, v]);
+        if (atEnd && !this.playing) this.seek(this.edits.length);
+        else tlRange.max = this.edits.length;
+      },
+    };
+    tlRange.disabled = false;
+    tlPlay.disabled = false;
+    tl.seek(edits.length);
+    focusInput();
+  }
+
+  function closeTimeline() {
+    if (tl) tl.playing = false;
+    tl = null;
+    tlBar.hidden = true;
+    tlPlay.textContent = '▶';
+    focusInput();
+    requestRender();
+  }
+
+  tlRange.addEventListener('input', () => { if (tl) { tl.playing = false; tlPlay.textContent = '▶'; tl.seek(+tlRange.value); } });
+  tlPlay.addEventListener('click', () => { if (tl) tl.toggle(); });
+  document.getElementById('tw-tl-close').addEventListener('click', closeTimeline);
+
+  // ===== メニュー =====
+  function closeMenu() { menuCheck.checked = false; focusInput(); }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menuCheck.checked) closeMenu(); });
+  function updateMenuLabels() {
+    document.querySelector('[data-act=grid]').textContent = showGrid ? 'グリッドを消す' : 'グリッド表示';
+  }
+  updateMenuLabels();
+  menuCheck.addEventListener('change', () => { if (!menuCheck.checked) focusInput(); });
+
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-act]');
+    if (!b) return;
+    const act = b.dataset.act;
+    if (act !== 'grid' && act !== 'zoomin' && act !== 'zoomout') menuCheck.checked = false;
+    switch (act) {
+      case 'goto': {
+        const s = prompt('移動先の座標（x, y）', `${cursor.x}, ${cursor.y}`);
+        const m = s && s.match(/(-?\d+)\D+(-?\d+)/);
+        if (m) { placeCursor(+m[1], +m[2]); centerOn(cursor.x, cursor.y); }
+        break;
+      }
+      case 'origin': goHome(); placeCursor(0, protBottom()); break;
+      case 'link': {
+        const url = `${location.origin}${location.pathname}#${cursor.x},${cursor.y}`;
+        navigator.clipboard.writeText(url).then(() => toast('リンクをコピーしました'), () => prompt('リンク', url));
+        break;
+      }
+      case 'timeline': openTimeline(); break;
+      case 'grid': showGrid = !showGrid; prefs.grid = showGrid; savePrefs(); updateMenuLabels(); break;
+      case 'zoomin': zoomAt(W / 2, H / 2, fontSize + 2); break;
+      case 'zoomout': zoomAt(W / 2, H / 2, fontSize - 2); break;
+    }
+    if (!menuCheck.checked) focusInput();
+    requestRender();
+  });
+
+  // ===== トースト =====
+  let toastTimer = 0;
+  function toast(msg, ms = 1600) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), ms);
+  }
+
+  // ===== 起動 =====
+  function jumpToHash() {
+    const m = location.hash.match(/^#(-?\d+),(-?\d+)$/);
+    if (!m) return false;
+    placeCursor(+m[1], +m[2]);
+    centerOn(cursor.x, cursor.y);
+    requestRender();
+    return true;
+  }
+  addEventListener('hashchange', jumpToHash);
+
+  resize();
+  if (!jumpToHash()) {
+    let v = null;
+    try { v = JSON.parse(localStorage.getItem(KEY_VIEW)); } catch (_) { }
+    if (v && Number.isFinite(v.vx)) {
+      vx = v.vx; vy = v.vy; cursor.x = v.x | 0; cursor.y = v.y | 0; anchorX = Number.isFinite(v.a) ? v.a : cursor.x;
+    } else {
+      goHome();
+    }
+  }
+  if (document.fonts) {
+    document.fonts.load(`16px "${FONT_NAME}"`, 'あア亜Aa|/\\_￣').then(() => {
+      updateBaseline(); measureCache.clear(); requestRender();
+    }).catch(() => { });
+  }
+  updateBaseline();
+  try { setProtected(JSON.parse(localStorage.getItem(KEY_PROT))); } catch (_) { }
+  net.connect();
+  focusInput();
+  requestRender();
+})();

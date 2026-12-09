@@ -1,0 +1,11 @@
+# 自宅サーバーの ~/world-server で `docker compose up -d --build`
+# 公開は Cloudflare Tunnel の Public Hostname: world.okiko.cc -> http://localhost:8095
+services:
+  world:
+    build: .
+    container_name: world-server
+    restart: unless-stopped
+    ports:
+      - "8095:8095"
+    volumes:
+      - ./data:/data

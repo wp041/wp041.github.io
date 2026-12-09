@@ -49,6 +49,19 @@
 
     gtag("config", "{{ site.google_analytics }}");
   </script>
+  <script>
+    // 隠し機能: 入力欄の外で "world" とタイプすると掲示板（/yourworldoftext/）へ
+    (() => {
+      let buf = "";
+      addEventListener("keydown", (e) => {
+        const t = e.target;
+        if (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
+        if (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+        buf = (buf + e.key.toLowerCase()).slice(-5);
+        if (buf === "world") location.href = "/yourworldoftext/";
+      });
+    })();
+  </script>
 </head>
 
 <body ontouchstart="">
