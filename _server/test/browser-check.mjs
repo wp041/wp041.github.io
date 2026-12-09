@@ -568,12 +568,33 @@ const SCENARIOS = {
         const shared = await page.evaluate(() => window.__shared);
         expect(shared.length === 1, 'スマホで共有メニューが出ない');
         url = shared[0] && shared[0].url;
+        // 共有メニューを閉じただけ（AbortError）なら何も出さない。出せなかったときは、リンクを画面に出す
+        await page.evaluate(() => { navigator.share = () => Promise.reject(new DOMException('閉じた', 'AbortError')); });
+        await press(t, page, '[data-act=link]');
+        await sleep(200);
+        expect(!(await page.isVisible('#tw-linkbox')), '共有メニューを閉じただけなのに、リンクの欄が出た');
+        await page.evaluate(() => { navigator.share = () => Promise.reject(new DOMException('出せない', 'NotAllowedError')); });
+        await press(t, page, '[data-act=link]');
+        await sleep(200);
+        expect(await page.isVisible('#tw-linkbox') && (await page.inputValue('#tw-linkbox-input')) === url, '共有メニューを出せなかったとき、リンクを画面に出さない');
+        await t.shot(page, 'linkbox');
+        await press(t, page, '[data-act=linkbox-close]');
+        await sleep(100);
+        expect(!(await page.isVisible('#tw-linkbox')), '「閉じる」でリンクの欄が閉じない');
       } else {
         expect(label === 'この場所のリンクをコピー', `ボタンの名前（${label}）`);
-        url = await page.evaluate(() => navigator.clipboard.readText());
+        if (await page.evaluate(() => window.isSecureContext)) url = await page.evaluate(() => navigator.clipboard.readText());
+        else {
+          // http のページ（LAN の試し用ページ）では、テストからクリップボードを読めない。コピーしたと知らせたか、リンクを画面に出したかを見る
+          const msg = await page.textContent('#tw-toast'), shown = await page.isVisible('#tw-linkbox');
+          expect(/コピーしました/.test(msg) || shown, `コピーしたとも知らせず、リンクも出さない（${msg}）`);
+          url = shown ? await page.inputValue('#tw-linkbox-input') : null;
+        }
       }
-      const m = /#(-?\d+),(-?\d+)$/.exec(url || '');
-      expect(m && Math.abs(+m[1] - 500) <= 1 && Math.abs(+m[2] - 300) <= 1, `リンクが見ている場所を指していない（${url}）`);
+      if (url !== null) {
+        const m = /#(-?\d+),(-?\d+)$/.exec(url || '');
+        expect(m && Math.abs(+m[1] - 500) <= 1 && Math.abs(+m[2] - 300) <= 1, `リンクが見ている場所を指していない（${url}）`);
+      }
       return page;
     },
   },

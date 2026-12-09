@@ -1381,8 +1381,14 @@
         const mx = Math.floor(vx + W / cw / 2), my = Math.floor(vy + H / ch / 2);
         const url = `${location.origin}${location.pathname}#${mx},${my}`;
         // スマホ・タブレットは共有メニュー（LINE・メッセージ・コピーなどを選べる）。パソコンはコピー
-        if (SHARE) { navigator.share({ title: document.title, url }).catch(() => { }); break; }
-        copyText(url).then(() => toast('リンクをコピーしました'), () => showLink(url));
+        if (SHARE) {
+          // 共有メニューを閉じただけ（AbortError）なら何もしない。出せなかったときは、リンクを画面に出す
+          navigator.share({ title: document.title, url }).catch((e) => {
+            if (!e || e.name !== 'AbortError') showLink(url, '共有メニューを出せなかったので、下のリンクをコピーしてください');
+          });
+          break;
+        }
+        copyText(url).then(() => toast('リンクをコピーしました'), () => showLink(url, 'コピーできなかったので、下のリンクをコピーしてください'));
         break;
       }
       case 'linkbox-close': linkBox.hidden = true; break;
@@ -1457,12 +1463,12 @@
   const linkBox = document.getElementById('tw-linkbox');
   const linkInput = document.getElementById('tw-linkbox-input');
   if (SHARE) document.querySelector('[data-act=link]').textContent = 'この場所のリンクを送る…';
-  function showLink(url) {
+  function showLink(url, msg) {
     linkBox.hidden = false;
     linkInput.value = url;
     linkInput.focus();
     linkInput.select();
-    toast('コピーできなかったので、下のリンクをコピーしてください', 3000);
+    toast(msg, 3000);
   }
 
   // 指で選んだ範囲のコピー・切り取り（パソコンは Ctrl+C / Ctrl+X）
