@@ -319,7 +319,6 @@
     ch = Math.round(fontSize * 1.125);
   }
   updateMetrics();
-  let showGrid = !!prefs.grid;
 
   let vx = 0, vy = 0; // 画面左上のマス座標（小数）
   const cursor = { x: 0, y: 0 };
@@ -359,7 +358,7 @@
   // サイト（_sass/main.scss）と同じ: 紙色の地に青一色
   const BLUE = '#0500ff';
   const theme = {
-    bg: '#fbfbf6', fg: BLUE, grid: 'rgba(5,0,255,.07)', cursor: 'rgba(5,0,255,.16)', cursorLine: BLUE,
+    bg: '#fbfbf6', fg: BLUE, cursor: BLUE, cursorLine: BLUE,
     sel: 'rgba(5,0,255,.10)', comp: 'rgba(5,0,255,.06)', axis: 'rgba(5,0,255,.18)', loading: 'rgba(5,0,255,.025)',
   };
 
@@ -435,12 +434,6 @@
       }
     }
 
-    // グリッド
-    if (showGrid) {
-      ctx.fillStyle = theme.grid;
-      for (let c = 0; c < cols; c++) ctx.fillRect(Math.round(sx(x0 + c)), 0, 1, H);
-      for (let r = 0; r < rows; r++) ctx.fillRect(0, Math.round(sy(y0 + r)), W, 1);
-    }
     // 原点の目印
     ctx.fillStyle = theme.axis;
     ctx.fillRect(Math.round(sx(0)) - 1, Math.round(sy(0)), 1, ch);
@@ -487,6 +480,12 @@
           }
         }
       }
+    }
+
+    // カーソル位置の文字は、青く塗ったカーソルの上に地の色で描き直す（反転表示）
+    if (!comp && !tl && focused) {
+      const v = cellAt(cursor.x, cursor.y);
+      if (v && v !== CONT) { ctx.fillStyle = theme.bg; drawGlyph(v, sx(cursor.x), sy(cursor.y) + baseOff); }
     }
 
     // 保護されたマス（書き換えできない所）は枠線で囲む
@@ -1013,17 +1012,13 @@
   // ===== メニュー =====
   function closeMenu() { menuCheck.checked = false; focusInput(); }
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menuCheck.checked) closeMenu(); });
-  function updateMenuLabels() {
-    document.querySelector('[data-act=grid]').textContent = showGrid ? 'グリッドを消す' : 'グリッド表示';
-  }
-  updateMenuLabels();
   menuCheck.addEventListener('change', () => { if (!menuCheck.checked) focusInput(); });
 
   document.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-act]');
     if (!b) return;
     const act = b.dataset.act;
-    if (act !== 'grid' && act !== 'zoomin' && act !== 'zoomout') menuCheck.checked = false;
+    if (act !== 'zoomin' && act !== 'zoomout') menuCheck.checked = false;
     switch (act) {
       case 'goto': {
         const s = prompt('移動先の座標（x, y）', `${cursor.x}, ${cursor.y}`);
@@ -1033,12 +1028,13 @@
       }
       case 'origin': goHome(); placeCursor(0, protBottom()); break;
       case 'link': {
-        const url = `${location.origin}${location.pathname}#${cursor.x},${cursor.y}`;
+        // いま画面の真ん中に見えている場所（開くとそこが真ん中に来る）
+        const mx = Math.floor(vx + W / cw / 2), my = Math.floor(vy + H / ch / 2);
+        const url = `${location.origin}${location.pathname}#${mx},${my}`;
         navigator.clipboard.writeText(url).then(() => toast('リンクをコピーしました'), () => prompt('リンク', url));
         break;
       }
       case 'timeline': openTimeline(); break;
-      case 'grid': showGrid = !showGrid; prefs.grid = showGrid; savePrefs(); updateMenuLabels(); break;
       case 'zoomin': zoomAt(W / 2, H / 2, fontSize + 2); break;
       case 'zoomout': zoomAt(W / 2, H / 2, fontSize - 2); break;
     }
