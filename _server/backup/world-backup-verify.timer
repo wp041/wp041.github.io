@@ -1,0 +1,9 @@
+[Unit]
+Description=Verify the world board backup every week
+
+[Timer]
+OnCalendar=Sun *-*-* 04:47:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

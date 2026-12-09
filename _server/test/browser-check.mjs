@@ -159,6 +159,18 @@ async function longPress(t, page, x, y, dx, dy) {
   for (let i = 1; i <= 6; i++) { await f.move(x + dx * i / 6, y + dy * i / 6); await sleep(30); }
   await f.up();
 }
+// spot から w×h マスが、すべて保存されているか（新しく開いたページで確かめる）
+async function missingCells(t, spot, w, h) {
+  const b = await openBoard(t, { prefs: { fontSize: 6 } });
+  await b.evaluate(([x, y]) => window.__board.goto(x, y), [spot.x + w / 2, spot.y + h / 2]);
+  await sleep(3000);
+  const missing = await b.evaluate(([x, y, w, h]) => {
+    let n = 0;
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) if (!window.__board.cellAt(x + i, y + j)) n++;
+    return n;
+  }, [spot.x, spot.y, w, h]);
+  expect(missing === 0, `貼り付けた ${w * h} マスのうち ${missing} マスが保存されていない`);
+}
 // 2つの要素が重なっていないか（下に出るバーとクレジットなど）
 async function expectNoOverlap(page, a, b) {
   const [ra, rb] = await page.evaluate(([a, b]) => [a, b].map((s) => { const r = document.querySelector(s).getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; }), [a, b]);
@@ -420,6 +432,12 @@ const SCENARIOS = {
     on: ['chromium-desktop', 'webkit-iphone', 'firefox-desktop'],
     async run(t) {
       const page = await openBoard(t);
+      // 年表は見ている場所の履歴だけを読み込む。試し用サーバーでは、はじめの場所に何もないことがあるので書いておく（本番には書かない）
+      if (!production) {
+        await placeAt(t, page, { x: 4, y: 9 });
+        await page.keyboard.insertText('tl');
+        await page.waitForFunction(() => window.__board.state().pending === 0, null, { timeout: 5000 });
+      }
       await page.click('[data-act=timeline]');
       await page.waitForFunction(() => window.__board.state().timelineReady && !document.getElementById('tw-tl-range').disabled, null, { timeout: 20000 })
         .catch(() => { throw new Fail('年表が読み込めない'); });
@@ -450,10 +468,49 @@ const SCENARIOS = {
       return b;
     },
   },
+  'timeline-area': {
+    on: ['chromium-desktop'],
+    writes: true,
+    async run(t) {
+      // 遠く離れた2か所に書いておき、片方で年表を開いてから、もう片方へ動かす
+      const p1 = randomSpot(), p2 = randomSpot();
+      const inside = (p, r) => p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3];
+      const page = await openBoard(t, { spot: p1 });
+      await placeAt(t, page, p1);
+      await page.keyboard.insertText('ONE');
+      await page.evaluate(([x, y]) => window.__board.goto(x, y), [p2.x, p2.y]);
+      await sleep(300);
+      await page.keyboard.insertText('TWO');
+      await page.waitForFunction(() => window.__board.state().pending === 0, null, { timeout: 5000 });
+      await page.evaluate(([x, y]) => window.__board.goto(x, y), [p1.x, p1.y]);
+      await sleep(300);
+      await page.click('[data-act=timeline]');
+      await page.waitForFunction(() => window.__board.state().timelineReady, null, { timeout: 20000 })
+        .catch(() => { throw new Fail('年表が読み込めない'); });
+      let s = await state(page);
+      expect(s.timelineRect && inside(p1, s.timelineRect) && !inside(p2, s.timelineRect),
+        `年表が、見ている場所の周りだけを読み込んでいない（${JSON.stringify(s.timelineRect)}）`);
+      expect(s.timelineRect[2] - s.timelineRect[0] < 4096 && s.timelineCount >= 3, `読み込んだ範囲・件数がおかしい（${JSON.stringify(s.timelineRect)}、${s.timelineCount} 件）`);
+      // いちばん新しい所を見たまま、もう1か所へ動かす → 読み込み直して、そこでもいちばん新しい所
+      await page.evaluate(([x, y]) => window.__board.goto(x, y), [p2.x, p2.y]);
+      await page.waitForFunction((p) => { const s = window.__board.state(); const r = s.timelineRect; return !s.timelineLoading && r && p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3]; }, p2, { timeout: 10000 })
+        .catch(() => { throw new Fail('年表を開いたまま動かしても、その場所の履歴を読み込み直さない'); });
+      s = await state(page);
+      const max = +(await page.getAttribute('#tw-tl-range', 'max'));
+      expect(+(await page.inputValue('#tw-tl-range')) === max && max === s.timelineCount, '読み込み直したあと、いちばん新しい所になっていない');
+      // はじまりを見たまま戻る → はじまりのまま
+      await page.$eval('#tw-tl-range', (el) => { el.value = 0; el.dispatchEvent(new Event('input', { bubbles: true })); });
+      await page.evaluate(([x, y]) => window.__board.goto(x, y), [p1.x, p1.y]);
+      await page.waitForFunction((p) => { const s = window.__board.state(); const r = s.timelineRect; return !s.timelineLoading && r && p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3]; }, p1, { timeout: 10000 })
+        .catch(() => { throw new Fail('元の場所に戻っても、読み込み直さない'); });
+      expect(+(await page.inputValue('#tw-tl-range')) === 0, '読み込み直すと、見ていた時点（はじまり）がずれる');
+      await t.shot(page, 'moved');
+      return page;
+    },
+  },
   'paste-big': {
     on: ['chromium-desktop'],
     writes: true,
-    known: '6,000 マスを超える貼り付けは、サーバーで切られて消える（PR3 で直す）',
     async run(t) {
       const spot = randomSpot();
       const W = 100, Hh = 100; // 1万マス
@@ -461,23 +518,36 @@ const SCENARIOS = {
       const a = await openBoard(t, { spot });
       await placeAt(t, a, spot);
       await pasteText(a, rows.join('\n'));
-      await sleep(25000); // 送り終わるのを待つ（サーバーの制限: 毎秒400マス）
-      const b = await openBoard(t, { prefs: { fontSize: 6 } });
-      await b.evaluate(([x, y]) => window.__board.goto(x, y), [spot.x + W / 2, spot.y + Hh / 2]);
       await sleep(3000);
-      const missing = await b.evaluate(([x, y, w, h]) => {
-        let n = 0;
-        for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) if (!window.__board.cellAt(x + i, y + j)) n++;
-        return n;
-      }, [spot.x, spot.y, W, Hh]);
-      expect(missing === 0, `貼り付けた ${W * Hh} マスのうち ${missing} マスが保存されていない`);
-      return b;
+      const hud = await a.textContent('#tw-hud');
+      expect(/送信中 [\d,]+ マス/.test(hud), `大きな貼り付けを送っている間、「送信中 N マス」が出ない（${hud}）`);
+      await a.waitForFunction(() => window.__board.state().pending === 0, null, { timeout: 40000 })
+        .catch(() => { throw new Fail('40 秒たっても送り終わらない'); });
+      await missingCells(t, spot, W, Hh);
+      expect(!/送信中/.test(await a.textContent('#tw-hud')), '送り終わっても「送信中」が消えない');
+      return a;
+    },
+  },
+  // 同じ回線（IP）の2つのタブで、同時に大きな貼り付けをする。サーバーの制限は IP ごとなので途中で切られるが、送り直してすべて保存される
+  'paste-two-tabs': {
+    on: ['chromium-desktop'],
+    writes: true,
+    async run(t) {
+      const W = 100, Hh = 50; // 5,000 マスずつ（合わせると、一度に書ける 6,000 マスを超える）
+      const text = Array.from({ length: Hh }, (_, i) => String.fromCharCode(65 + i % 26).repeat(W)).join('\n');
+      const spots = [randomSpot(), randomSpot()];
+      const pages = [];
+      for (const spot of spots) { const p = await openBoard(t, { spot }); await placeAt(t, p, spot); pages.push(p); }
+      await Promise.all(pages.map((p) => pasteText(p, text)));
+      await Promise.all(pages.map((p) => p.waitForFunction(() => window.__board.state().pending === 0, null, { timeout: 40000 })))
+        .catch(() => { throw new Fail('40 秒たっても送り終わらない'); });
+      for (const spot of spots) await missingCells(t, spot, W, Hh);
+      return pages[0];
     },
   },
   'offline-reload': {
-    on: ['chromium-desktop'],
+    on: ['chromium-desktop', 'webkit-iphone'],
     writes: true,
-    known: '接続が切れている間に打った文字が、再読み込みで消える（PR3 で直す）',
     async run(t) {
       const spot = randomSpot();
       const token = 'off' + Math.random().toString(36).slice(2, 8);
@@ -485,6 +555,8 @@ const SCENARIOS = {
       await placeAt(t, a, spot);
       await a.keyboard.insertText(token);
       await sleep(500);
+      const hud = await a.textContent('#tw-hud');
+      expect(hud.includes(`未送信 ${token.length} マス`), `つながっていない間に打つと「未送信 N マス」が出る（${hud}）`);
       // 同じタブで、今度はつながるサーバーで開き直す
       await a.goto(`${pageUrl}?debug=test#${spot.x},${spot.y}`);
       await waitOnline(a);

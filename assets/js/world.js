@@ -172,16 +172,27 @@
   }
 
   // ===== 通信 =====
+  // 書き込みは、サーバーの制限（1人あたり一度に BUCKET_SIZE マス、毎秒 BUCKET_RATE マス回復）を超えないよう、少しずつ送る。
+  // 送った書き込みには番号（id）を付け、サーバーから「保存した（ok）」が届くまで手元に残す。
+  // 途中で切られた（slow）分や、接続が切れて返事が来なかった分は、送り直す。
+  // まだ保存されていない書き込みは localStorage にも残し、ページを閉じても、次に開いたときに送る
+  const BUCKET_SIZE = 6000, BUCKET_RATE = 400; // server.py と同じ
+  const KEY_OUT = 'tw:board:outbox:'; // ＋ページごとの印。まだ保存されていない書き込み
+  const OUT_MAX = 50000; // 端末に残しておく上限（マス）
   const net = (() => {
     let ws = null;
     let online = false;
     let people = 0;
     let retry = 0;
-    let outbox = []; // 送る前の書き込み [x, y, v]
-    let sendTimer = 0;
+    let outbox = []; // 送る前の書き込み [x, y, v, n]（古い順。n は書いた順の番号）
+    const inflight = new Map(); // 送ったが、まだ「保存した」が届いていない書き込み。id -> [[x, y, v, n], ...]
+    const pend = new Map(); // まだ保存されていないマス。"x,y" -> そのマスにいちばん新しく書いたときの n
+    let pendSince = 0; // まだ保存されていない書き込みが、いつからあるか
+    let seq = 0, msgId = 0;
+    let tokens = BUCKET_SIZE, tokensAt = 0; // サーバーの制限の残り（手元での見積もり）
+    let sendTimer = 0, sendDue = 0;
     const loaded = new Set(); // 中身を受け取ったチャンク
     const requested = new Set(); // 問い合わせ中のチャンク
-    const pendingLocal = new Map(); // 問い合わせ中のチャンクに自分が書いたもの（届いた中身の上に書き直す）
     let histCb = null;
 
     function connect() {
@@ -191,12 +202,16 @@
         retry = 0;
         requested.clear();
         loaded.clear(); // つながり直したら見えている所を取り直す
+        tokens = BUCKET_SIZE;
+        tokensAt = performance.now();
         flush();
         requestRender();
       };
       ws.onclose = () => {
         online = false;
         ws = null;
+        // 「保存した」が届いていない書き込みは、つながり直したら送り直す（送る前の書き込みより古いので、前へ）
+        if (inflight.size) { outbox = [...inflight.values()].flat().concat(outbox); inflight.clear(); }
         if (histCb) { histCb(null); histCb = null; }
         scheduleReconnect();
         requestRender();
@@ -206,18 +221,20 @@
         let m;
         try { m = JSON.parse(ev.data); } catch (_) { return; }
         if (m.t === 'c') {
+          const got = new Set();
           for (const k in m.c) {
             const c = newChunk();
             for (const [i, v] of m.c[k]) { if (i >= 0 && i < c.cells.length && v) { c.cells[i] = v; c.n++; } }
             chunks.set(k, c);
             requested.delete(k);
             loaded.add(k);
-            const mine = pendingLocal.get(k);
-            if (mine) { for (const [x, y, v] of mine) setIn(chunks, x, y, v); pendingLocal.delete(k); }
+            got.add(k);
           }
+          if (pend.size) overlay(got);
           requestRender();
         } else if (m.t === 'w') {
-          for (const [x, y, v] of m.e) setIn(chunks, x, y, v);
+          // ほかの人の書き込み。自分がまだ保存されていない書き込みをしたマスは、あとで自分のが保存されるので上書きしない
+          for (const [x, y, v] of m.e) if (!pend.has(x + ',' + y)) setIn(chunks, x, y, v);
           if (tl) tl.addLive(m.ts, m.e);
           requestRender();
         } else if (m.t === 'p') {
@@ -227,8 +244,11 @@
           requestRender();
         } else if (m.t === 'h') {
           if (histCb) histCb(m);
+        } else if (m.t === 'ok') {
+          settle(m.id, Infinity);
         } else if (m.t === 'slow') {
-          toast('書き込みが速すぎるので、一部が保存されませんでした', 4000);
+          if (typeof m.id === 'number') settle(m.id, m.keep);
+          else toast('書き込みが速すぎるので、一部が保存されませんでした', 4000); // 古いサーバー
         }
       };
     }
@@ -243,29 +263,126 @@
       return false;
     }
 
+    // 送るのを ms 後に。すでにもっと早く送る予定なら、そのまま
+    function schedule(ms) {
+      const due = performance.now() + ms;
+      if (sendTimer && sendDue <= due) return;
+      clearTimeout(sendTimer);
+      sendDue = due;
+      sendTimer = setTimeout(flush, ms);
+    }
+
     function queue(x, y, v) {
-      outbox.push([x, y, v]);
-      const k = Math.floor(x / CHUNK_W) + ',' + Math.floor(y / CHUNK_H);
-      if (!loaded.has(k)) {
-        if (!pendingLocal.has(k)) pendingLocal.set(k, []);
-        pendingLocal.get(k).push([x, y, v]);
-      }
-      if (!sendTimer) sendTimer = setTimeout(flush, 40);
+      const n = ++seq;
+      outbox.push([x, y, v, n]);
+      if (!pend.size) pendSince = performance.now();
+      pend.set(x + ',' + y, n);
+      schedule(40);
+      saveSoon();
     }
 
     function flush() {
       clearTimeout(sendTimer);
       sendTimer = 0;
-      if (!outbox.length) return;
+      if (!online || !outbox.length) return;
+      const now = performance.now();
+      tokens = Math.min(BUCKET_SIZE, tokens + (now - tokensAt) * BUCKET_RATE / 1000);
+      tokensAt = now;
       // 同じマスへの書き込みは最後のものだけ送る
       const last = new Map();
       for (const e of outbox) last.set(e[0] + ',' + e[1], e);
       const list = [...last.values()];
-      for (let i = 0; i < list.length; i += 3000) {
-        if (!send({ t: 'w', e: list.slice(i, i + 3000) })) return; // つながっていなければ溜めておく
+      let sent = 0;
+      while (sent < list.length && tokens >= 1) {
+        const part = list.slice(sent, sent + Math.min(3000, Math.floor(tokens)));
+        const id = ++msgId;
+        if (!send({ t: 'w', id, e: part.map((e) => [e[0], e[1], e[2]]) })) break;
+        inflight.set(id, part);
+        tokens -= part.length;
+        sent += part.length;
       }
-      outbox = [];
+      outbox = list.slice(sent);
+      // 残りは、制限が回復してから
+      if (outbox.length) schedule(clamp((Math.min(outbox.length, BUCKET_RATE) - tokens) / BUCKET_RATE * 1000, 100, 1000));
+      saveSoon();
+      requestRender();
     }
+
+    // id の書き込みのうち、先頭から keep 個はサーバーが保存した。残りは送り直す
+    function settle(id, keep) {
+      const part = inflight.get(id);
+      if (!part) return;
+      inflight.delete(id);
+      const n = Math.min(keep, part.length);
+      for (let i = 0; i < n; i++) {
+        const e = part[i], k = e[0] + ',' + e[1];
+        if (pend.get(k) === e[3]) pend.delete(k);
+      }
+      if (n < part.length) {
+        // そのあとで同じマスに書き直したものは、そちらが新しいので送り直さない
+        const rest = part.slice(n).filter((e) => pend.get(e[0] + ',' + e[1]) === e[3]);
+        outbox = rest.concat(outbox);
+        tokens = 0; // サーバーの制限の残りは、見積もりより少なかった（同じ回線のほかのタブなど）。回復を待つ
+        tokensAt = performance.now();
+        schedule(1000);
+      }
+      saveSoon();
+      requestRender();
+    }
+
+    // まだ保存されていない自分の書き込みを、届いたチャンクの中身の上に書き直す（古い順に。最後に書いたものが残る）
+    function overlay(keys) {
+      const put = (e) => { if (keys.has(Math.floor(e[0] / CHUNK_W) + ',' + Math.floor(e[1] / CHUNK_H))) setIn(chunks, e[0], e[1], e[2]); };
+      for (const part of inflight.values()) part.forEach(put);
+      outbox.forEach(put);
+    }
+
+    // ===== まだ保存されていない書き込みを、端末（localStorage）に残す =====
+    // ページごとに別のキーにする（同時に開いているほかのタブの分を消さないため）
+    const TAB = Math.random().toString(36).slice(2, 10);
+    let saveTimer = 0, saveWarned = false;
+    function saveSoon() { if (!saveTimer) saveTimer = setTimeout(save, 400); }
+    function save() {
+      clearTimeout(saveTimer);
+      saveTimer = 0;
+      try {
+        if (!pend.size) { localStorage.removeItem(KEY_OUT + TAB); return; }
+        const last = new Map();
+        for (const part of inflight.values()) for (const e of part) last.set(e[0] + ',' + e[1], e);
+        for (const e of outbox) last.set(e[0] + ',' + e[1], e);
+        const list = [...last.values()].filter((e) => pend.get(e[0] + ',' + e[1]) === e[3]).slice(-OUT_MAX);
+        localStorage.setItem(KEY_OUT + TAB, JSON.stringify({ t: Date.now(), e: list.map((e) => [e[0], e[1], e[2]]) }));
+      } catch (_) {
+        if (!saveWarned) { saveWarned = true; toast('まだ送れていない書き込みを、この端末に残せませんでした', 4000); }
+      }
+    }
+    // 前に開いたときに送れなかった書き込みを引き継ぐ。引き継ぐのは、同じタブの前のページ（再読み込み）の分と、
+    // しばらく更新されていない（閉じたタブの）分。ほかのタブで開いている分は、そのタブに任せる
+    function restore() {
+      let prev = null;
+      try { prev = sessionStorage.getItem('tw:tab'); sessionStorage.setItem('tw:tab', TAB); } catch (_) { }
+      let n = 0;
+      try {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const key = localStorage.key(i);
+          if (!key || !key.startsWith(KEY_OUT)) continue;
+          let d = null;
+          try { d = JSON.parse(localStorage.getItem(key)); } catch (_) { }
+          if (key !== KEY_OUT + prev && d && Date.now() - d.t < 120000) continue;
+          localStorage.removeItem(key);
+          if (d && Array.isArray(d.e)) {
+            for (const e of d.e) {
+              if (Array.isArray(e) && e.length === 3 && Number.isInteger(e[0]) && Number.isInteger(e[1]) && typeof e[2] === 'string') { queue(e[0], e[1], e[2]); n++; }
+            }
+          }
+        }
+      } catch (_) { }
+      if (n) save();
+      return n;
+    }
+    setInterval(() => { if (pend.size) save(); }, 30000); // 開いている間は、ほかのタブに引き継がれないよう時刻を新しくしておく
+    addEventListener('pagehide', () => { flush(); save(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) save(); });
 
     // 見えている範囲（＋周り1チャンク）を問い合わせる
     function want(cx0, cy0, cx1, cy1) {
@@ -287,28 +404,28 @@
       }
     }
 
-    // 履歴をすべて取ってくる
-    function history(onPage) {
+    // 履歴を取ってくる。rect [x0, y0, x1, y1] を渡すと、その範囲だけ
+    function history(onPage, rect) {
       return new Promise((resolve, reject) => {
         const all = [];
-        let after = 0;
+        const ask = (after) => send(rect ? { t: 'h', after, r: rect } : { t: 'h', after });
         histCb = (m) => {
           if (!m) { reject(new Error('切断されました')); return; }
           for (const e of m.e) all.push(e);
-          if (m.e.length) after = m.e[m.e.length - 1][0];
           onPage(all.length);
-          if (m.more) send({ t: 'h', after });
+          if (m.more && m.e.length) ask(m.e[m.e.length - 1][0]);
           else { histCb = null; resolve(all); }
         };
-        if (!send({ t: 'h', after: 0 })) { histCb = null; reject(new Error('サーバーにつながっていません')); }
+        if (!ask(0)) { histCb = null; reject(new Error('サーバーにつながっていません')); }
       });
     }
 
-    addEventListener('pagehide', flush);
     return {
-      connect, queue, flush, want, history,
+      connect, queue, flush, want, history, restore,
       get online() { return online; },
       get people() { return people; },
+      get pending() { return pend.size; }, // まだ保存されていないマスの数
+      get pendingFor() { return pend.size ? performance.now() - pendSince : 0; }, // それがいつからあるか（ms）
       isLoaded: (k) => loaded.has(k),
     };
   })();
@@ -456,13 +573,13 @@
     const cx0 = Math.floor(xa / CHUNK_W), cx1 = Math.floor(xb / CHUNK_W);
     const cy0 = Math.floor(ya / CHUNK_H), cy1 = Math.floor(yb / CHUNK_H);
     if (!tl) net.want(cx0, cy0, cx1, cy1);
+    else checkTimelineRange();
 
-    // まだ届いていないチャンクはうっすら塗る
-    if (!tl) {
-      ctx.fillStyle = theme.loading;
-      for (let cy = cy0; cy <= cy1; cy++) for (let cx = cx0; cx <= cx1; cx++) {
-        if (!net.isLoaded(cx + ',' + cy)) ctx.fillRect(sx(cx * CHUNK_W), sy(cy * CHUNK_H), CHUNK_W * cw, CHUNK_H * ch);
-      }
+    // まだ届いていないチャンクはうっすら塗る（年表では、履歴を読み込んでいない所）
+    ctx.fillStyle = theme.loading;
+    for (let cy = cy0; cy <= cy1; cy++) for (let cx = cx0; cx <= cx1; cx++) {
+      const ready = tl ? inRect(tl.rect, cx * CHUNK_W, cy * CHUNK_H) : net.isLoaded(cx + ',' + cy);
+      if (!ready) ctx.fillRect(sx(cx * CHUNK_W), sy(cy * CHUNK_H), CHUNK_W * cw, CHUNK_H * ch);
     }
 
     // 原点の目印
@@ -593,6 +710,10 @@
     let t = `${cursor.x}, ${cursor.y}`;
     if (sel && !tl) { const s = normSel(); t += `  選択 ${s.x1 - s.x0 + 1}×${s.y1 - s.y0 + 1}`; }
     t += net.online ? `  ·  ● ${net.people}人` : '  ·  ○ 接続中…';
+    // まだ保存されていない書き込み。つながっていなければすぐ、つながっていれば長引いたとき（大きな貼り付け）だけ出す
+    const p = net.pending;
+    if (p && !net.online) t += `  ·  未送信 ${p.toLocaleString()} マス`;
+    else if (p && net.pendingFor > 1500) t += `  ·  送信中 ${p.toLocaleString()} マス`;
     if (t !== hudText) { hud.textContent = t; hudText = t; }
   }
 
@@ -1089,22 +1210,75 @@
     return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
+  // 年表は、いま見ている場所（＋周りのチャンク margin 個分）の履歴だけを読み込む（全部だと、書き込みが増えるほど重くなる）
+  const TL_MAX_W = 4096, TL_MAX_H = 2048; // server.py の HISTORY_MAX_W / HISTORY_MAX_H と同じ
+  function viewRect(margin) {
+    const cx0 = Math.floor(vx / CHUNK_W) - margin, cy0 = Math.floor(vy / CHUNK_H) - margin;
+    const cx1 = Math.floor((vx + W / cw) / CHUNK_W) + margin, cy1 = Math.floor((vy + H / ch) / CHUNK_H) + margin;
+    let x0 = cx0 * CHUNK_W, y0 = cy0 * CHUNK_H, x1 = (cx1 + 1) * CHUNK_W - 1, y1 = (cy1 + 1) * CHUNK_H - 1;
+    // 広すぎるときは、真ん中を残して縮める
+    if (x1 - x0 + 1 > TL_MAX_W) { x0 = Math.floor((x0 + x1) / 2 / CHUNK_W) * CHUNK_W - TL_MAX_W / 2; x1 = x0 + TL_MAX_W - 1; }
+    if (y1 - y0 + 1 > TL_MAX_H) { y0 = Math.floor((y0 + y1) / 2 / CHUNK_H) * CHUNK_H - TL_MAX_H / 2; y1 = y0 + TL_MAX_H - 1; }
+    return [x0, y0, x1, y1];
+  }
+  function inRect(r, x, y) { return x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]; }
+  function covers(r, q) { return q[0] >= r[0] && q[1] >= r[1] && q[2] <= r[2] && q[3] <= r[3]; }
+
+  let tlLoading = false, tlTimer = 0, tlRetryAt = 0;
+  // edits: [id, ts, x, y, v]
+  async function loadHistory() {
+    const rect = viewRect(2);
+    tlLoading = true;
+    tlDate.textContent = '履歴を読み込み中…';
+    try {
+      const edits = await net.history((n) => { tlDate.textContent = `履歴を読み込み中… ${n.toLocaleString()} 件`; }, rect);
+      return { rect, edits: edits.filter((e) => inRect(rect, e[2], e[3])) }; // 古いサーバーは全部を返すので、ここでも絞る
+    } catch (err) {
+      tlDate.textContent = '読み込めませんでした: ' + err.message;
+      return null;
+    } finally {
+      tlLoading = false;
+    }
+  }
+
+  // 年表を開いたまま、読み込んだ範囲の外へ動かしたら、動かし終わってから読み込み直す（render から呼ぶ）
+  function checkTimelineRange() {
+    if (tlLoading || performance.now() < tlRetryAt) return;
+    clearTimeout(tlTimer);
+    tlTimer = covers(tl.rect, viewRect(0)) ? 0 : setTimeout(reloadTimeline, 400);
+  }
+  async function reloadTimeline() {
+    tlTimer = 0;
+    const t = tl;
+    if (!t || tlLoading || covers(t.rect, viewRect(0))) return;
+    const atEnd = t.idx === t.edits.length;
+    const time = t.idx > 0 ? t.edits[t.idx - 1][1] : -Infinity; // 見ていた時刻
+    const got = await loadHistory();
+    if (tl !== t) return; // 読み込んでいる間に閉じた
+    if (!got) { tlRetryAt = performance.now() + 5000; return; }
+    t.rect = got.rect;
+    t.edits = got.edits;
+    t.chunks = new Map();
+    t.applied = 0;
+    // 同じ時刻の位置へ（いちばん新しい所を見ていたなら、いちばん新しい所へ）
+    let lo = 0, hi = t.edits.length;
+    if (atEnd) lo = hi;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (t.edits[mid][1] <= time) lo = mid + 1; else hi = mid; }
+    t.seek(lo);
+  }
+
   async function openTimeline() {
-    if (tl) return;
+    if (tl || tlLoading) return;
     sel = null;
     tlBar.hidden = false;
     tlRange.disabled = true;
     tlPlay.disabled = true;
-    tlDate.textContent = '履歴を読み込み中…';
-    let edits;
-    try {
-      edits = await net.history((n) => { tlDate.textContent = `履歴を読み込み中… ${n.toLocaleString()} 件`; });
-    } catch (err) {
-      tlDate.textContent = '読み込めませんでした: ' + err.message;
-      return;
-    }
-    // edits: [id, ts, x, y, v]
+    tlRetryAt = 0;
+    const got = await loadHistory();
+    if (!got || tlBar.hidden) return; // 読み込めなかった、または読み込んでいる間に閉じた
+    const edits = got.edits;
     tl = {
+      rect: got.rect, // 読み込んだ範囲 [x0, y0, x1, y1]
       edits,
       chunks: new Map(),
       applied: 0, // tl.chunks に反映済みの件数
@@ -1137,10 +1311,10 @@
         };
         requestAnimationFrame(tick);
       },
-      // 見ている間に届いた書き込みも年表の最後に足す
+      // 見ている間に届いた書き込みも年表の最後に足す（読み込んだ範囲の中のものだけ）
       addLive(ts, cells) {
         const atEnd = this.idx === this.edits.length;
-        for (const [x, y, v] of cells) this.edits.push([0, ts, x, y, v]);
+        for (const [x, y, v] of cells) if (inRect(this.rect, x, y)) this.edits.push([0, ts, x, y, v]);
         if (atEnd && !this.playing) this.seek(this.edits.length);
         else tlRange.max = this.edits.length;
       },
@@ -1154,6 +1328,8 @@
   function closeTimeline() {
     if (tl) tl.playing = false;
     tl = null;
+    clearTimeout(tlTimer);
+    tlTimer = 0;
     tlBar.hidden = true;
     tlPlay.textContent = '▶';
     refocus();
@@ -1292,6 +1468,8 @@
           cursor: { x: cursor.x, y: cursor.y }, vx, vy, fontSize, focused, composing,
           online: net.online, people: net.people, sel: sel ? normSel() : null, timeline: !!tl,
           timelineReady: !!(tl && tl.edits), active: document.activeElement ? document.activeElement.id : '',
+          timelineRect: tl ? tl.rect : null, timelineLoading: tlLoading, timelineCount: tl ? tl.edits.length : 0,
+          timelineTime: tl && tl.idx > 0 ? tl.edits[tl.idx - 1][1] : 0, pending: net.pending,
         };
       },
       cellAt,
@@ -1343,6 +1521,8 @@
   }
   updateBaseline();
   try { setProtected(JSON.parse(localStorage.getItem(KEY_PROT))); } catch (_) { }
+  const restored = net.restore();
+  if (restored) toast(`前に送れなかった書き込み ${restored.toLocaleString()} マスを送ります`, 4000);
   net.connect();
   updateKeyboard();
   if (!TOUCH_UI) focusInput();
