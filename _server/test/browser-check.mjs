@@ -71,6 +71,25 @@ const run = {
     await cdp('Input.insertText', { text: 'テスト ｱｲｳ abc' });
     await sleep(800);
   },
+  async tap() {
+    // スマホ: 指でタップしたあとも入力欄にフォーカスが残る（キーボードが閉じない）か。ドラッグのあとも確かめる
+    await cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+    await cdp('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    await open(url + (url.includes('?') ? '&' : '?') + 'server=ws://127.0.0.1:9/');
+    const touch = async (type, x, y) => cdp('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] });
+    const focused = () => evaluate(`document.activeElement && document.activeElement.id`);
+    await touch('touchStart', 120, 500); await touch('touchEnd'); await sleep(600);
+    const afterTap = await focused();
+    await touch('touchStart', 200, 500); for (let i = 1; i <= 10; i++) { await touch('touchMove', 200 - i * 8, 500 - i * 5); await sleep(16); } await touch('touchEnd'); await sleep(600);
+    const afterDrag = await focused();
+    await touch('touchStart', 150, 450); await touch('touchEnd'); await sleep(600);
+    const afterTap2 = await focused();
+    console.log(`     フォーカス: タップ後=${afterTap} ドラッグ後=${afterDrag} もう一度タップ後=${afterTap2}`);
+    if ([afterTap, afterDrag, afterTap2].some((f) => f !== 'tw-input')) errors.push('タップ・ドラッグのあとに入力欄からフォーカスが外れた（キーボードが閉じる）');
+    await cdp('Input.insertText', { text: 'あ' }); await sleep(300);
+    await cdp('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp('Emulation.clearDeviceMetricsOverride');
+  },
   async emoji() {
     // 絵文字が青い単色で、全角（2マス）に収まるか。各行の後ろの | がそろえば幅が正しい
     await open(url + (url.includes('?') ? '&' : '?') + 'server=ws://127.0.0.1:9/', { fontSize: 32 });

@@ -924,6 +924,14 @@
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  // iPhone: タップの最後に来るマウスのクリックで入力欄からフォーカスが外れ、キーボードが閉じてしまう。
+  // キャンバスのクリックではフォーカスを動かさず、指を離した瞬間（キーボードを出せる操作の中）に入力欄へ戻す
+  canvas.addEventListener('mousedown', (e) => e.preventDefault());
+  canvas.addEventListener('touchend', (e) => {
+    if (tl || e.touches.length) return;
+    if (e.cancelable) e.preventDefault();
+    focusInput();
+  }, { passive: false });
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
