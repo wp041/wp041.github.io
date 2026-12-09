@@ -107,6 +107,14 @@ async function waitRow(page, x, y, text, ms = 8000) {
 }
 // マス (x, y) の画面上の位置
 const screenOf = (page, x, y) => page.evaluate(([x, y]) => window.__board.screenOf(x, y), [x, y]);
+// マス (0, 0) の左上が、画面の点（デバイスピクセル）の境目にあるか。ずれていると文字がぼやける
+async function expectSnapped(page, when) {
+  const off = await page.evaluate(() => {
+    const a = window.__board.screenOf(0, 0), b = window.__board.screenOf(1, 1), k = devicePixelRatio;
+    return [(a.x - (b.x - a.x) / 2) * k, (a.y - (b.y - a.y) / 2) * k].map((v) => Math.abs(v - Math.round(v)));
+  });
+  expect(off.every((d) => d < 1e-6), `${when}、表示位置が画面の点の境目にそろっていない（ずれ ${off.map((d) => d.toFixed(3)).join(', ')} 点）`);
+}
 
 // ===== 指の操作 =====
 // Chromium は本物のタッチを送れる。WebKit はページの中でタッチ・ポインターのイベントを作って送る
@@ -225,11 +233,15 @@ const SCENARIOS = {
   async drag(t) {
     const page = await openBoard(t, { server: OFFLINE, prefs: { fontSize: 24 } });
     const before = await state(page);
-    await dragBy(t, page, 300, 400, -200, -120, { holdMs: 200 });
+    await dragBy(t, page, 300, 400, -200.4, -120.6, { holdMs: 200 });
     await sleep(200);
     const after = await state(page);
     expect(Math.abs(after.vx - before.vx - 200 / 12) < 1.5 && Math.abs(after.vy - before.vy - 120 / 27) < 1.5,
       `ドラッグで画面が動かない（${before.vx.toFixed(1)},${before.vy.toFixed(1)} → ${after.vx.toFixed(1)},${after.vy.toFixed(1)}）`);
+    // 動かしたあとも、真ん中に合わせたあとも、文字がくっきり描かれる位置にある（そろえる処理がないと、スマホ・タブレットの画面で失敗する）
+    await expectSnapped(page, 'ドラッグのあと');
+    await page.evaluate(() => window.__board.goto(10, 10));
+    await expectSnapped(page, '真ん中に合わせたあと');
     return page;
   },
   type: {
@@ -261,6 +273,9 @@ const SCENARIOS = {
       }
       const flag = await page.evaluate(([x, y]) => window.__board.cellAt(x, y), [spot.x + 2, spot.y + 3]);
       expect(flag === '🇯🇵', `国旗が1マスに入っていない（${flag}）`);
+      // サーバーにも保存された（別のタブで開いても見える）
+      const other = await openBoard(t, { spot });
+      await waitRow(other, spot.x, spot.y + 3, '1️⃣🇯🇵#️⃣🇺🇸|');
       // 絵文字の行（上の4行）に、青以外の色（カラー絵文字）がないか。文字が描き終わるのを待ってから数える。
       // Firefox は国旗だけ、指定した単色のフォントを使わずカラーで描く（Firefox の決まり）ので、国旗の行は見ない
       await sleep(1500);
