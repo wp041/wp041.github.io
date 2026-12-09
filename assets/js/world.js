@@ -1068,6 +1068,30 @@
     requestRender();
   });
 
+  // ===== 実機の確認用（?debug を付けたときだけ）: タップやフォーカスの出来事を画面に出す =====
+  if (new URLSearchParams(location.search).has('debug')) {
+    const box = document.createElement('pre');
+    box.style.cssText = 'position:fixed;left:0;top:0;z-index:9;margin:0;padding:4px;font:10px/1.25 monospace;color:#0500ff;background:rgba(251,251,246,.9);border:1px solid #0500ff;pointer-events:none;max-width:70vw;white-space:pre-wrap';
+    document.body.appendChild(box);
+    const lines = [];
+    const t0 = performance.now();
+    const log = (s) => {
+      lines.push(`${((performance.now() - t0) / 1000).toFixed(2)} ${s}`);
+      while (lines.length > 22) lines.shift();
+      box.textContent = 'debug ' + (document.querySelector('script[src*="world.js"]')?.src.split('v=')[1] || '') + '\n' + lines.join('\n');
+    };
+    const who = (el) => (el ? el.id || el.tagName.toLowerCase() : '-');
+    for (const t of ['touchstart', 'touchend', 'touchcancel', 'pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'click']) {
+      window.addEventListener(t, (e) => log(`${t} @${who(e.target)}${e.defaultPrevented ? ' (止めた)' : ''} active=${who(document.activeElement)}`), true);
+      window.addEventListener(t, (e) => { if (e.defaultPrevented) log(`  └ ${t} は既定の動作を止めた`); });
+    }
+    ta.addEventListener('focus', () => log('入力欄 focus'));
+    ta.addEventListener('blur', (e) => log(`入力欄 blur → ${who(e.relatedTarget)}`));
+    for (const t of ['compositionstart', 'compositionend', 'beforeinput', 'input']) ta.addEventListener(t, (e) => log(`${t} ${e.inputType || ''} ${JSON.stringify(e.data ?? '')}`));
+    if (window.visualViewport) visualViewport.addEventListener('resize', () => log(`画面の高さ ${Math.round(visualViewport.height)}（キーボード${visualViewport.height < innerHeight - 100 ? 'あり' : 'なし'}）`));
+    log('開始');
+  }
+
   // ===== トースト =====
   let toastTimer = 0;
   function toast(msg, ms = 1600) {
