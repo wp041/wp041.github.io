@@ -1,0 +1,16 @@
+# 試し用サーバー（LAN 専用。Cloudflare には出さない）。データは捨ててよい。
+# 自宅サーバーの ~/world-server-test で:
+#   docker compose -f compose.test.yml -p world-test up -d --build
+# サーバーの変更は、まずここに入れて _server/test/ のテストを通してから本番（compose.yml）に入れる。
+# http で開いたページ（手元・LAN の試し用ページ）は、ここ（:8096）につながる。
+services:
+  world-test:
+    build: .
+    container_name: world-server-test
+    restart: unless-stopped
+    environment:
+      - PORT=8096
+    ports:
+      - "8096:8096"
+    volumes:
+      - ./data:/data

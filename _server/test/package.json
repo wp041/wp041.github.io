@@ -1,0 +1,12 @@
+{
+  "name": "board-tests",
+  "private": true,
+  "description": "掲示板（/yourworldoftext/）のブラウザのテスト。run.sh から使う",
+  "type": "module",
+  "scripts": {
+    "browsers": "playwright install chromium webkit firefox"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.2"
+  }
+}

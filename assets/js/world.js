@@ -15,9 +15,10 @@
   const MIN_FS = 6;
   const MAX_FS = 72;
   const DEFAULT_FS = 16;
-  // 公開サイトからは Cloudflare Tunnel 経由、手元（LAN）で開いたときは自宅サーバーへ直接
+  // 公開サイト（https）は Cloudflare Tunnel 経由で本番へ。
+  // http で開いたページ（手元・LAN の試し用ページ）は、試し用サーバー（:8096）へ。テストや実機確認で本番に書き込まないため
   const WS_URL = new URLSearchParams(location.search).get('server') ||
-    (location.protocol === 'https:' ? 'wss://world.okiko.cc/' : 'ws://192.168.10.14:8095/');
+    (location.protocol === 'https:' ? 'wss://world.okiko.cc/' : 'ws://192.168.10.14:8096/');
   const KEY_VIEW = 'tw:board:view';
   const KEY_PREFS = 'tw:prefs';
   const KEY_PROT = 'tw:board:protected';
@@ -1069,8 +1070,11 @@
   });
 
   // ===== 実機の確認用（?debug を付けたときだけ）: タップやフォーカスの出来事を画面に出す =====
-  if (new URLSearchParams(location.search).has('debug')) {
+  // ?debug=test は自動テスト用で、画面には何も出さず window.__board だけを用意する
+  const DEBUG = new URLSearchParams(location.search).get('debug');
+  if (DEBUG !== null) {
     const box = document.createElement('pre');
+    if (DEBUG === 'test') box.hidden = true;
     box.style.cssText = 'position:fixed;left:0;top:0;z-index:9;margin:0;padding:4px;font:10px/1.25 monospace;color:#0500ff;background:rgba(251,251,246,.9);border:1px solid #0500ff;pointer-events:none;max-width:70vw;white-space:pre-wrap';
     document.body.appendChild(box);
     const lines = [];
@@ -1090,6 +1094,26 @@
     for (const t of ['compositionstart', 'compositionend', 'beforeinput', 'input']) ta.addEventListener(t, (e) => log(`${t} ${e.inputType || ''} ${JSON.stringify(e.data ?? '')}`));
     if (window.visualViewport) visualViewport.addEventListener('resize', () => log(`画面の高さ ${Math.round(visualViewport.height)}（キーボード${visualViewport.height < innerHeight - 100 ? 'あり' : 'なし'}）`));
     log('開始');
+
+    // 自動テスト（_server/test/browser-check.mjs）が、画面の中の状態を読むための窓口
+    window.__board = {
+      state() {
+        return {
+          cursor: { x: cursor.x, y: cursor.y }, vx, vy, fontSize, focused, composing,
+          online: net.online, people: net.people, sel: sel ? normSel() : null, timeline: !!tl,
+          timelineReady: !!(tl && tl.edits), active: document.activeElement ? document.activeElement.id : '',
+        };
+      },
+      cellAt,
+      // (x, y) から w マス分の文字列（全角の右半分は飛ばし、空きは空白）
+      row(x, y, w) {
+        let s = '';
+        for (let i = 0; i < w; i++) { const v = cellAt(x + i, y); if (v !== CONT) s += v || ' '; }
+        return s;
+      },
+      goto(x, y) { placeCursor(x, y); centerOn(x, y); requestRender(); },
+      screenOf(x, y) { return { x: (x - vx + 0.5) * cw, y: (y - vy + 0.5) * ch }; },
+    };
   }
 
   // ===== トースト =====
