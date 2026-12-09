@@ -66,6 +66,7 @@ const PROFILES = [
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // テストの書き込みは、ほかと重ならないよう遠くのランダムな場所で行う
 const randomSpot = () => ({ x: 100000 + Math.floor(Math.random() * 800000), y: 100000 + Math.floor(Math.random() * 800000) });
+const TOUCH = ['chromium-android', 'webkit-iphone', 'webkit-ipad']; // 指で使う画面
 const OFFLINE = 'ws://127.0.0.1:65000/'; // つながらないサーバー（9 番などはブラウザが始めから禁止しているので使わない）
 
 class Fail extends Error { }
@@ -135,17 +136,40 @@ async function tap(t, page, x, y) {
   const f = await finger(t, page);
   await f.down(x, y); await sleep(60); await f.up();
 }
-async function dragBy(t, page, x, y, dx, dy) {
+// holdMs: 離す前に止める時間（止めてから離すと、指で払ったときの慣性が出ない）
+async function dragBy(t, page, x, y, dx, dy, { stepMs = 16, holdMs = 0, steps = 12 } = {}) {
   if (!t.profile.touch) {
     await page.mouse.move(x, y); await page.mouse.down();
-    for (let i = 1; i <= 12; i++) { await page.mouse.move(x + dx * i / 12, y + dy * i / 12); await sleep(16); }
+    for (let i = 1; i <= steps; i++) { await page.mouse.move(x + dx * i / steps, y + dy * i / steps); await sleep(stepMs); }
+    await sleep(holdMs);
     await page.mouse.up();
     return;
   }
   const f = await finger(t, page);
   await f.down(x, y);
-  for (let i = 1; i <= 12; i++) { await f.move(x + dx * i / 12, y + dy * i / 12); await sleep(16); }
+  for (let i = 1; i <= steps; i++) { await f.move(x + dx * i / steps, y + dy * i / steps); await sleep(stepMs); }
+  await sleep(holdMs);
   await f.up();
+}
+// 長押ししてから、指を (dx, dy) だけ動かして離す
+async function longPress(t, page, x, y, dx, dy) {
+  const f = await finger(t, page);
+  await f.down(x, y);
+  await sleep(650);
+  for (let i = 1; i <= 6; i++) { await f.move(x + dx * i / 6, y + dy * i / 6); await sleep(30); }
+  await f.up();
+}
+// 2つの要素が重なっていないか（下に出るバーとクレジットなど）
+async function expectNoOverlap(page, a, b) {
+  const [ra, rb] = await page.evaluate(([a, b]) => [a, b].map((s) => { const r = document.querySelector(s).getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; }), [a, b]);
+  const overlap = ra[0] < rb[2] && rb[0] < ra[2] && ra[1] < rb[3] && rb[1] < ra[3];
+  expect(!overlap || ra[3] - ra[1] === 0 || rb[3] - rb[1] === 0, `${a} と ${b} が重なっている`);
+}
+// ボタンを押す（指で使う画面はタップ）
+async function press(t, page, selector) {
+  if (t.profile.touch) await page.locator(selector).tap();
+  else await page.click(selector);
+  await sleep(150);
 }
 // 書きたい場所へ行って、そのマスをタップ（クリック）してカーソルを置く
 async function placeAt(t, page, spot) {
@@ -189,7 +213,7 @@ const SCENARIOS = {
   async drag(t) {
     const page = await openBoard(t, { server: OFFLINE, prefs: { fontSize: 24 } });
     const before = await state(page);
-    await dragBy(t, page, 300, 400, -200, -120);
+    await dragBy(t, page, 300, 400, -200, -120, { holdMs: 200 });
     await sleep(200);
     const after = await state(page);
     expect(Math.abs(after.vx - before.vx - 200 / 12) < 1.5 && Math.abs(after.vy - before.vy - 120 / 27) < 1.5,
@@ -226,16 +250,169 @@ const SCENARIOS = {
     },
   },
   tap: {
-    on: ['chromium-android', 'webkit-iphone', 'webkit-ipad'],
+    on: TOUCH,
     async run(t) {
       const page = await openBoard(t, { server: OFFLINE });
+      expect((await state(page)).active !== 'tw-input', '開いただけで入力欄が選ばれている（キーボードが勝手に開く）');
+      await dragBy(t, page, 200, 500, -60, -40, { holdMs: 200 });
+      await sleep(200);
+      expect((await state(page)).active !== 'tw-input', 'ドラッグしただけで入力欄が選ばれた（キーボードが勝手に開く）');
       await placeAt(t, page, { x: 30, y: 20 });
-      await dragBy(t, page, 200, 500, -60, -40);
-      await sleep(300);
+      await dragBy(t, page, 200, 500, -60, -40, { holdMs: 200 });
+      await sleep(200);
+      expect((await state(page)).active === 'tw-input', 'キーボードが開いているときにドラッグしたら、入力欄が外れた（キーボードが閉じる）');
       await placeAt(t, page, { x: 31, y: 21 });
       await page.keyboard.insertText('あ');
       await sleep(200);
       await waitRow(page, 31, 21, 'あ', 1000);
+      return page;
+    },
+  },
+  buttons: {
+    on: TOUCH,
+    async run(t) {
+      const page = await openBoard(t, { server: OFFLINE });
+      const fs = (await state(page)).fontSize;
+      await press(t, page, '[data-act=zoomin]');
+      const s = await state(page);
+      expect(s.fontSize > fs, '「拡大」が効かない');
+      expect(s.active !== 'tw-input', '「拡大」を押したら入力欄が選ばれた（キーボードが勝手に開く）');
+      for (const act of ['undo', 'redo', 'paste']) expect(await page.isVisible(`[data-act=${act}]`), `指で使う画面に「${act}」のボタンが出ていない`);
+      return page;
+    },
+  },
+  longpress: {
+    on: TOUCH,
+    writes: true,
+    async run(t) {
+      const spot = randomSpot();
+      const ctx = await t.newContext(t.profile.engine === chromium ? { permissions: ['clipboard-read', 'clipboard-write'] } : {});
+      const page = await openBoard(t, { prefs: { fontSize: 24 }, ctx });
+      await placeAt(t, page, spot);
+      await page.keyboard.insertText('ABCDEFGH');
+      await sleep(200);
+      const a = await screenOf(page, spot.x, spot.y);
+      const b = await screenOf(page, spot.x + 3, spot.y);
+      await longPress(t, page, a.x, a.y, b.x - a.x, 0);
+      await sleep(200);
+      const s = await state(page);
+      expect(s.sel && s.sel.x0 === spot.x && s.sel.x1 === spot.x + 3 && s.sel.y0 === spot.y && s.sel.y1 === spot.y,
+        `長押しから指を動かしても、範囲が選べない（${JSON.stringify(s.sel)}）`);
+      expect(await page.isVisible('#tw-selbar'), '範囲を選んでも、コピー・消すなどのボタンが出ない');
+      await expectNoOverlap(page, '#tw-selbar', '.credit');
+      await t.shot(page, 'selected');
+      await press(t, page, '[data-act=sel-copy]');
+      const msg = await page.textContent('#tw-toast');
+      expect(msg === 'コピーしました', `「コピー」を押しても、コピーできない（${msg}）`);
+      // Chrome は、コピーした中身も確かめる（https か手元のページのときだけ、クリップボードを読める）
+      if (t.profile.engine === chromium && await page.evaluate(() => window.isSecureContext)) {
+        const got = await page.evaluate(() => navigator.clipboard.readText());
+        expect(got === 'ABCD', `コピーした中身が違う（${got}）`);
+      }
+      await press(t, page, '[data-act=sel-clear]');
+      await waitRow(page, spot.x, spot.y, '    EFGH', 2000);
+      expect(!(await page.isVisible('#tw-selbar')), '消したあとも、選択のボタンが残っている');
+      return page;
+    },
+  },
+  'undo-touch': {
+    on: TOUCH,
+    async run(t) {
+      const page = await openBoard(t, { server: OFFLINE });
+      await placeAt(t, page, { x: 40, y: 30 });
+      await page.keyboard.insertText('xyz');
+      await sleep(200);
+      await press(t, page, '[data-act=undo]');
+      const after = await page.evaluate(() => window.__board.row(40, 30, 3));
+      expect(after === '   ', `「取り消し」で消えない（${after}）`);
+      await press(t, page, '[data-act=redo]');
+      await waitRow(page, 40, 30, 'xyz', 1000);
+      return page;
+    },
+  },
+  'paste-touch': {
+    on: TOUCH,
+    async run(t) {
+      const ctx = await t.newContext(t.profile.engine === chromium ? { permissions: ['clipboard-read', 'clipboard-write'] } : {});
+      const page = await openBoard(t, { server: OFFLINE, ctx });
+      await placeAt(t, page, { x: 50, y: 40 });
+      const text = 'はり\nつけ';
+      // Chrome は、クリップボードに入れておく（https か手元のページのときだけ。LAN の試し用ページは http なので、貼り付けの欄になる）
+      if (t.profile.engine === chromium && await page.evaluate(() => window.isSecureContext)) await page.evaluate((s) => navigator.clipboard.writeText(s), text);
+      await press(t, page, '[data-act=paste]');
+      await sleep(400);
+      // クリップボードを読めないブラウザでは、長押しで貼り付ける欄が出る
+      if (await page.isVisible('#tw-pastebox')) {
+        await expectNoOverlap(page, '#tw-pastebox', '.credit');
+        await t.shot(page, 'pastebox');
+        await page.evaluate((s) => {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', s);
+          document.getElementById('tw-pastebox-input').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+        }, text);
+      }
+      await waitRow(page, 50, 40, 'はり', 1500);
+      await waitRow(page, 50, 41, 'つけ', 1500);
+      expect(!(await page.isVisible('#tw-pastebox')), '貼り付けたあとも、貼り付けの欄が残っている');
+      return page;
+    },
+  },
+  keyboard: {
+    on: TOUCH,
+    async run(t) {
+      // キーボードが開いた状態を、visualViewport の高さを縮めて真似る
+      const ctx = await t.newContext();
+      await ctx.addInitScript(() => {
+        const vv = new EventTarget();
+        Object.assign(vv, { height: innerHeight, width: innerWidth, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0, scale: 1 });
+        Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => vv });
+        window.__fakeKeyboard = (h) => { vv.height = h; vv.dispatchEvent(new Event('resize')); };
+      });
+      const page = await openBoard(t, { server: OFFLINE, ctx });
+      const H = await page.evaluate(() => innerHeight);
+      // 画面の下のほうのマスをタップしてから、キーボードを開く
+      const c = await page.evaluate(([y]) => { const s = window.__board.state(); return { x: Math.floor(s.vx + 5), y: Math.floor(s.vy + y) }; }, [Math.floor((H - 90) / 18)]);
+      await placeAt(t, page, c);
+      await page.evaluate((h) => window.__fakeKeyboard(h), Math.round(H * 0.5));
+      await sleep(300);
+      const p = await screenOf(page, c.x, c.y);
+      expect(p.y < H * 0.5 - 10, `キーボードが開いても、カーソルがキーボードの下に隠れたまま（画面の ${Math.round(p.y)}px、見えるのは ${Math.round(H * 0.5)}px まで）`);
+      expect(await page.evaluate(() => document.body.classList.contains('kb-open')), 'キーボードが開いたことに気づいていない');
+      expect(!(await page.isVisible('.credit')), 'キーボードが開いている間も、クレジットが出ている');
+      expect(await page.isVisible('[data-act=kbclose]'), '「キーボードを閉じる」が出ていない');
+      await t.shot(page, 'open');
+      await press(t, page, '[data-act=kbclose]');
+      expect((await state(page)).active !== 'tw-input', '「キーボードを閉じる」で入力欄が外れない');
+      await page.evaluate((h) => window.__fakeKeyboard(h), H);
+      await sleep(200);
+      expect(!(await page.evaluate(() => document.body.classList.contains('kb-open'))), 'キーボードを閉じても、開いたままの表示');
+      return page;
+    },
+  },
+  'android-backspace': {
+    on: ['chromium-android'],
+    async run(t) {
+      const page = await openBoard(t, { server: OFFLINE });
+      await placeAt(t, page, { x: 60, y: 50 });
+      await page.keyboard.insertText('abc');
+      await sleep(150);
+      // Android のキーボードは、Backspace を keydown で送らず、入力欄の文字を消すだけのことがある。それを真似る
+      await page.evaluate(() => { const ta = document.getElementById('tw-input'); ta.setSelectionRange(ta.value.length, ta.value.length); document.execCommand('delete'); });
+      await sleep(200);
+      const row = await page.evaluate(() => window.__board.row(60, 50, 3));
+      expect(row === 'ab ', `入力欄が空のときの Backspace が効かない（${row}）`);
+      return page;
+    },
+  },
+  fling: {
+    on: TOUCH,
+    async run(t) {
+      const page = await openBoard(t, { server: OFFLINE });
+      await dragBy(t, page, 300, 500, -240, 0, { steps: 6 });
+      const v0 = (await state(page)).vx;
+      await sleep(400);
+      const v1 = (await state(page)).vx;
+      expect(v1 - v0 > 3, `指で払っても、すべらない（離したあと ${(v1 - v0).toFixed(1)} マス）`);
       return page;
     },
   },
@@ -251,6 +428,7 @@ const SCENARIOS = {
       await page.$eval('#tw-tl-range', (el, v) => { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); }, Math.floor(max / 2));
       await sleep(300);
       expect((await page.textContent('#tw-tl-date')).includes(' / '), '時点を動かしても日時が出ない');
+      await expectNoOverlap(page, '#tw-timeline', '.credit');
       await t.shot(page, 'open');
       await page.click('#tw-tl-close');
       await sleep(200);
@@ -334,7 +512,7 @@ for (const profile of PROFILES) {
     const contexts = [];
     const t = {
       profile, errors: [], pages: [],
-      async newContext() { const c = await browser.newContext({ ...profile.opts, locale: 'ja-JP' }); contexts.push(c); return c; },
+      async newContext(extra = {}) { const c = await browser.newContext({ ...profile.opts, locale: 'ja-JP', ...extra }); contexts.push(c); return c; },
       async shot(page, suffix) { await page.screenshot({ path: join(outDir, `${profile.name}--${name}--${suffix}.png`) }); },
     };
     const started = Date.now();

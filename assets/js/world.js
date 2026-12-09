@@ -56,7 +56,7 @@
     if (w) return w;
     const cp = g.codePointAt(0);
     if (cp >= 0xFF61 && cp <= 0xFF9F) w = 1; // 半角カナ
-    else if (jisWide.has(String.fromCodePoint(cp)) || isWideRange(cp) || g.includes('️') || isEmoji(cp)) w = 2;
+    else if (jisWide.has(String.fromCodePoint(cp)) || isWideRange(cp) || g.includes('\uFE0F') || isEmoji(cp)) w = 2;
     else w = 1;
     widthCache.set(g, w);
     return w;
@@ -336,6 +336,12 @@
   let focused = false;
   let tl = null; // 年表モードのときの状態
 
+  // 指で使う端末（スマホ・タブレット）か。キーボードを勝手に開かない、貼り付け・取り消しのボタンを出す、などに使う
+  const TOUCH_UI = matchMedia('(pointer: coarse)').matches;
+  let lastPointer = TOUCH_UI ? 'touch' : 'mouse'; // 直前に触ったのが指（ペン）かマウスか
+  // Android は、何も入っていない入力欄で Backspace を押しても知らせが来ないことがある。見えない印を1文字入れておき、消えたら Backspace とみなす
+  const SENTINEL = /Android/i.test(navigator.userAgent) ? '\u200B' : '';
+
   function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
 
   // ===== DOM =====
@@ -350,6 +356,11 @@
   const tlRange = document.getElementById('tw-tl-range');
   const tlPlay = document.getElementById('tw-tl-play');
   const tlDate = document.getElementById('tw-tl-date');
+  const selBar = document.getElementById('tw-selbar');
+  const pasteBox = document.getElementById('tw-pastebox');
+  const pasteInput = document.getElementById('tw-pastebox-input');
+  const undoBtn = document.querySelector('[data-act=undo]');
+  const redoBtn = document.querySelector('[data-act=redo]');
   let W = 0, H = 0, dpr = 1;
 
   function resize() {
@@ -360,7 +371,20 @@
     canvas.height = Math.round(H * dpr);
     requestRender();
   }
-  addEventListener('resize', resize);
+  addEventListener('resize', () => { resize(); updateKeyboard(); });
+
+  // 年表のバー・選択のボタン・貼り付けの欄を、左下のクレジットのすぐ上に出す（クレジットの高さは画面の幅で変わる）。
+  // スマホのキーボードが開いているときは、キーボードのすぐ上に出す
+  const creditEl = document.querySelector('.credit');
+  function placeBars() {
+    const r = creditEl.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const visibleBottom = vv ? vv.offsetTop + vv.height : innerHeight;
+    const top = Math.min(r.height ? r.top : innerHeight, visibleBottom);
+    document.documentElement.style.setProperty('--above-credit', Math.max(8, Math.round(innerHeight - top + 8)) + 'px');
+  }
+  // フォントが届いて折り返しが変わったときも置き直す
+  if (window.ResizeObserver) new ResizeObserver(placeBars).observe(creditEl);
 
   // サイト（_sass/main.scss）と同じ: 紙色の地に青一色
   const BLUE = '#0500ff';
@@ -524,13 +548,16 @@
     flushFontLoad();
     placeInput();
     updateHud();
+    selBar.hidden = !(sel && !tl && lastPointer !== 'mouse'); // 指で選んだときだけ、コピーなどのボタンを出す
+    undoBtn.classList.toggle('off', !undoStack.length);
+    redoBtn.classList.toggle('off', !redoStack.length);
   }
 
   function drawGlyph(g, x, baseline) {
     const cp = g.codePointAt(0);
     if (isEmoji(cp) && !jisWide.has(String.fromCodePoint(cp))) {
       // 絵文字は単色の Noto Emoji で青く描く。U+FE0F があると Chrome がカラー絵文字にするので、描くときだけ外す
-      g = g.replace(/️/g, '');
+      g = g.replace(/\uFE0F/g, '');
       const f = ctx.font;
       ctx.font = `${fontSize}px "${EMOJI_FONT}", ${FONT_FAMILY}`;
       requestGlyph(g);
@@ -555,7 +582,9 @@
   // IME の変換候補がカーソルの位置に出るよう、見えない入力欄を動かす
   function placeInput() {
     const x = (cursor.x - vx) * cw, y = (cursor.y - vy) * ch;
-    ta.style.transform = `translate(${Math.round(clamp(x, 0, W - 4))}px, ${Math.round(clamp(y, 0, H - ch))}px)`;
+    // 指で使う端末は、入力欄を画面の上のほうに置く（下にあると、iPhone がキーボードの上に見せようとして画面ごと動かすため）
+    const maxY = TOUCH_UI ? Math.max(0, H * 0.3) : H - ch;
+    ta.style.transform = `translate(${Math.round(clamp(x, 0, W - 4))}px, ${Math.round(clamp(y, 0, maxY))}px)`;
     ta.style.height = ch + 'px';
   }
 
@@ -683,13 +712,42 @@
     breakMerge();
   }
 
+  // 画面のうち、いま見えている範囲（スマホでキーボードが開いていると、その上だけ）
+  function visibleRect() {
+    const vv = window.visualViewport;
+    if (!vv) return { top: 0, h: H };
+    const top = clamp(vv.offsetTop, 0, H);
+    return { top, h: clamp(vv.height, ch * 3, H - top) };
+  }
+
   function ensureVisible() {
     const m = 2;
-    const cols = W / cw, rows = H / ch;
+    const cols = W / cw;
+    const r = visibleRect();
+    const top = r.top / ch, rows = r.h / ch;
     if (cursor.x < vx + m) vx = cursor.x - m;
     else if (cursor.x + 2 > vx + cols - m) vx = cursor.x + 2 - cols + m;
-    if (cursor.y < vy + 1) vy = cursor.y - 1;
-    else if (cursor.y + 1 > vy + rows - 2) vy = cursor.y + 1 - rows + 2;
+    if (cursor.y < vy + top + 1) vy = cursor.y - 1 - top;
+    else if (cursor.y + 1 > vy + top + rows - 2) vy = cursor.y + 1 - rows + 2 - top;
+  }
+
+  // スマホのキーボードが開いているか。開いている間は、クレジットとロゴを隠し、「キーボードを閉じる」を出す
+  // iPhone は visualViewport の高さが、Android は画面（innerHeight）そのものが縮む。入力していないときの高さと比べる
+  let fullH = 0, lastW = 0, kbOpen = false;
+  function updateKeyboard() {
+    const vv = window.visualViewport;
+    const h = vv ? vv.height : innerHeight;
+    if (innerWidth !== lastW) { lastW = innerWidth; fullH = 0; } // 向きが変わったら測り直す
+    if (!focused || !fullH) fullH = Math.max(innerHeight, h);
+    const open = TOUCH_UI && focused && h < fullH - 120;
+    if (open !== kbOpen) { kbOpen = open; document.body.classList.toggle('kb-open', open); }
+    if (open) ensureVisible();
+    placeBars();
+    requestRender();
+  }
+  if (window.visualViewport) {
+    visualViewport.addEventListener('resize', updateKeyboard);
+    visualViewport.addEventListener('scroll', updateKeyboard);
   }
 
   // はじめの場所: 説明文が左上に見える位置。狭い画面（スマホ）では右上の操作の文字と重ならないよう、その下から
@@ -788,9 +846,20 @@
     requestRender();
   });
 
+  function resetInput() {
+    ta.value = SENTINEL;
+    if (SENTINEL && document.activeElement === ta) ta.setSelectionRange(SENTINEL.length, SENTINEL.length);
+  }
   function flushInput() {
-    const v = ta.value;
-    ta.value = '';
+    const raw = ta.value;
+    // Android: 入れておいた印が消えた = Backspace が押された
+    if (SENTINEL && raw === '') {
+      resetInput();
+      if (!tl) { if (sel) { clearSel(); sel = null; } else backspace(); ensureVisible(); requestRender(); }
+      return;
+    }
+    const v = SENTINEL ? raw.split(SENTINEL).join('') : raw;
+    resetInput();
     if (v) insertText(v, 'type');
   }
   ta.addEventListener('input', (e) => {
@@ -837,16 +906,24 @@
     breakMerge();
   });
 
-  ta.addEventListener('focus', () => { focused = true; requestRender(); });
-  ta.addEventListener('blur', () => { focused = false; composing = false; comp = ''; requestRender(); });
+  ta.addEventListener('focus', () => { focused = true; resetInput(); updateKeyboard(); requestRender(); });
+  ta.addEventListener('blur', () => { focused = false; composing = false; comp = ''; updateKeyboard(); requestRender(); });
   function focusInput() { ta.focus({ preventScroll: true }); }
+  // ボタンやメニューを使ったあとに入力欄へ戻す。指で使ったときは戻さない（キーボードが勝手に開いてしまうので）
+  function refocus() { if (lastPointer === 'mouse') focusInput(); }
+  document.addEventListener('pointerdown', (e) => { lastPointer = e.pointerType === 'mouse' ? 'mouse' : 'touch'; }, true);
 
   // ===== マウス・タッチ =====
   const pointers = new Map();
   let drag = null, pinch = null;
 
+  let pressTimer = 0; // 長押しで範囲選択を始めるためのタイマー
+  let fling = null; // 指で払ったあとの慣性
+  let tapToType = false; // 指でタップした（＝ここに書く）。touchend でもう一度入力欄を選ぶ（iPhone はそこでないとキーボードを開かない）
   canvas.addEventListener('pointerdown', (e) => {
     if (menuCheck.checked) closeMenu();
+    fling = null;
+    clearTimeout(pressTimer);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     try { canvas.setPointerCapture(e.pointerId); } catch (_) { }
     if (pointers.size === 2) {
@@ -857,13 +934,27 @@
     }
     if (pointers.size > 2) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const touch = e.pointerType !== 'mouse';
     const mode = e.shiftKey && !tl ? 'select' : 'pan';
-    drag = { sx: e.clientX, sy: e.clientY, lx: e.clientX, ly: e.clientY, moved: false, mode };
+    drag = { sx: e.clientX, sy: e.clientY, lx: e.clientX, ly: e.clientY, moved: false, mode, touch, samples: [] };
     if (mode === 'select') {
       const c = cellFromScreen(e.clientX, e.clientY);
       if (sel) { sel.bx = c.x; sel.by = c.y; } // 既存の選択を伸ばす
       else sel = { ax: c.x, ay: c.y, bx: c.x, by: c.y };
       requestRender();
+    }
+    // 指: 動かさずに長押ししたら範囲選択を始める（そのまま指を動かすと広がる）
+    if (touch && !tl) {
+      pressTimer = setTimeout(() => {
+        const d = drag;
+        if (!d || d.moved || pointers.size !== 1) return;
+        const c = cellFromScreen(d.sx, d.sy);
+        d.mode = 'select';
+        d.moved = true;
+        sel = { ax: c.x, ay: c.y, bx: c.x, by: c.y };
+        if (navigator.vibrate) navigator.vibrate(15);
+        requestRender();
+      }, 450);
     }
     e.preventDefault();
   });
@@ -882,14 +973,16 @@
       return;
     }
     if (!drag) return;
-    if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 4) {
+    if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > (drag.touch ? 8 : 4)) {
       drag.moved = true;
+      clearTimeout(pressTimer);
       if (drag.mode === 'pan') canvas.classList.add('panning');
     }
     if (!drag.moved) return;
     if (drag.mode === 'pan') {
       vx -= (e.clientX - drag.lx) / cw;
       vy -= (e.clientY - drag.ly) / ch;
+      if (drag.touch) { drag.samples.push([e.timeStamp, e.clientX, e.clientY]); if (drag.samples.length > 6) drag.samples.shift(); }
     } else {
       const c = cellFromScreen(e.clientX, e.clientY);
       sel.bx = c.x; sel.by = c.y;
@@ -902,6 +995,7 @@
     if (!pointers.has(e.pointerId)) return;
     pointers.delete(e.pointerId);
     canvas.classList.remove('panning');
+    clearTimeout(pressTimer);
     if (pinch) {
       if (pointers.size < 2) pinch = null;
       drag = null;
@@ -911,16 +1005,47 @@
     if (!drag) return;
     const d = drag;
     drag = null;
+    // マウスは今までどおり、離したら入力欄へ。指は「タップ」したときだけ（ドラッグ・長押しではキーボードを開かない）
+    let write = !d.touch;
     if (e.type === 'pointerup' && !d.moved && !tl) {
       const c = cellFromScreen(e.clientX, e.clientY);
       if (d.mode === 'pan') { sel = null; placeCursor(c.x, c.y); }
       else if (sel && sel.ax === sel.bx && sel.ay === sel.by) { sel = null; placeCursor(c.x, c.y); }
+      write = true;
     } else if (d.mode === 'select' && sel) {
       cursor.x = sel.bx; cursor.y = sel.by;
+    } else if (d.touch && d.mode === 'pan' && e.type === 'pointerup') {
+      startFling(d.samples, e.timeStamp);
     }
-    focusInput();
+    tapToType = d.touch && write;
+    if (write) focusInput();
     saveViewSoon();
     requestRender();
+  }
+
+  // 指で払ったら、少しの間すべるように動かす
+  function startFling(samples, now) {
+    const recent = samples.filter((s) => now - s[0] < 120);
+    if (recent.length < 2) return;
+    const a = recent[0], b = recent[recent.length - 1];
+    const dt = Math.max(16, b[0] - a[0]);
+    let px = (b[1] - a[1]) / dt, py = (b[2] - a[2]) / dt; // 1ms あたりの px
+    if (Math.hypot(px, py) < 0.3) return;
+    const f = fling = {};
+    let last = performance.now();
+    const step = (t) => {
+      if (fling !== f) return; // 次に触ったら止める
+      const ms = clamp(t - last, 0, 50);
+      last = t;
+      vx -= px * ms / cw;
+      vy -= py * ms / ch;
+      const k = Math.pow(0.996, ms);
+      px *= k; py *= k;
+      requestRender();
+      if (Math.hypot(px, py) < 0.02) { fling = null; saveViewSoon(); return; }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
   }
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
@@ -928,10 +1053,13 @@
   // iPhone: タップの最後に来るマウスのクリックで入力欄からフォーカスが外れ、キーボードが閉じてしまう。
   // キャンバスのクリックではフォーカスを動かさず、指を離した瞬間（キーボードを出せる操作の中）に入力欄へ戻す
   canvas.addEventListener('mousedown', (e) => e.preventDefault());
+  // 指で触ったときのブラウザ標準の動き（長押しのメニュー、ダブルタップの拡大、マウスのクリックの代わり）は使わない。
+  // 長押しは範囲選択に使う。これを止めないと、長押しのあとの最初のタップが効かないことがある（Chrome）
+  canvas.addEventListener('touchstart', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
   canvas.addEventListener('touchend', (e) => {
-    if (tl || e.touches.length) return;
-    if (e.cancelable) e.preventDefault();
-    focusInput();
+    if (e.touches.length) return;
+    if (e.cancelable) e.preventDefault(); // タップの最後に来るマウスのクリックで、入力欄が外れないように
+    if (tapToType) { tapToType = false; focusInput(); }
   }, { passive: false });
 
   canvas.addEventListener('wheel', (e) => {
@@ -1020,7 +1148,7 @@
     tlRange.disabled = false;
     tlPlay.disabled = false;
     tl.seek(edits.length);
-    focusInput();
+    refocus();
   }
 
   function closeTimeline() {
@@ -1028,7 +1156,7 @@
     tl = null;
     tlBar.hidden = true;
     tlPlay.textContent = '▶';
-    focusInput();
+    refocus();
     requestRender();
   }
 
@@ -1037,9 +1165,9 @@
   document.getElementById('tw-tl-close').addEventListener('click', closeTimeline);
 
   // ===== メニュー =====
-  function closeMenu() { menuCheck.checked = false; focusInput(); }
+  function closeMenu() { menuCheck.checked = false; refocus(); }
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menuCheck.checked) closeMenu(); });
-  menuCheck.addEventListener('change', () => { if (!menuCheck.checked) focusInput(); });
+  menuCheck.addEventListener('change', () => { if (!menuCheck.checked) refocus(); });
 
   document.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-act]');
@@ -1058,16 +1186,78 @@
         // いま画面の真ん中に見えている場所（開くとそこが真ん中に来る）
         const mx = Math.floor(vx + W / cw / 2), my = Math.floor(vy + H / ch / 2);
         const url = `${location.origin}${location.pathname}#${mx},${my}`;
-        navigator.clipboard.writeText(url).then(() => toast('リンクをコピーしました'), () => prompt('リンク', url));
+        copyText(url).then(() => toast('リンクをコピーしました'), () => prompt('リンク', url));
         break;
       }
       case 'timeline': openTimeline(); break;
       case 'zoomin': zoomAt(W / 2, H / 2, fontSize + 2); break;
       case 'zoomout': zoomAt(W / 2, H / 2, fontSize - 2); break;
+      case 'undo': undo(); break;
+      case 'redo': redo(); break;
+      case 'paste': pasteFromClipboard(); break;
+      case 'pastebox-close': pasteBox.hidden = true; break;
+      case 'kbclose': ta.blur(); break;
+      case 'sel-copy': copySel(false); break;
+      case 'sel-cut': copySel(true); break;
+      case 'sel-clear': if (sel) { clearSel(); sel = null; } break;
+      case 'sel-cancel': sel = null; break;
     }
-    if (!menuCheck.checked) focusInput();
+    if (!menuCheck.checked && act !== 'kbclose' && act !== 'paste') refocus();
     requestRender();
   });
+
+  // 文字をクリップボードへ。navigator.clipboard は https のページでしか使えないので、
+  // 使えないとき（LAN の試し用ページなど）は、見えない欄の文字を選んでコピーする昔の方法を使う
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text);
+    const had = document.activeElement;
+    const t = document.createElement('textarea');
+    t.value = text;
+    t.readOnly = true; // スマホでキーボードを出さない
+    t.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;font-size:16px';
+    document.body.appendChild(t);
+    t.select();
+    t.setSelectionRange(0, text.length);
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { }
+    t.remove();
+    if (had === ta) focusInput();
+    return ok ? Promise.resolve() : Promise.reject(new Error('copy'));
+  }
+
+  // 指で選んだ範囲のコピー・切り取り（パソコンは Ctrl+C / Ctrl+X）
+  function copySel(cut) {
+    if (!sel) return;
+    copyText(selText()).then(() => {
+      toast(cut ? '切り取りました' : 'コピーしました');
+      if (cut && sel) { clearSel(); sel = null; requestRender(); }
+    }, () => toast('コピーできませんでした'));
+  }
+
+  // 貼り付けボタン（指で使う端末）。読めないブラウザでは、長押しで貼り付ける欄を出す
+  async function pasteFromClipboard() {
+    if (tl) return;
+    let text = null;
+    try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch (_) { text = null; }
+    if (text === null) { openPasteBox(); return; }
+    if (!text) { toast('クリップボードが空です'); return; }
+    insertText(text, 'paste');
+    breakMerge();
+  }
+  function openPasteBox() {
+    pasteBox.hidden = false;
+    pasteInput.value = '';
+    pasteInput.focus();
+  }
+  function pasteFromBox(text) {
+    pasteBox.hidden = true;
+    pasteInput.value = '';
+    if (text && !tl) { insertText(text, 'paste'); breakMerge(); }
+  }
+  pasteInput.addEventListener('paste', (e) => { e.preventDefault(); pasteFromBox(e.clipboardData.getData('text/plain')); });
+  // キーボードのクリップボードの候補（Android）は、paste ではなく文字の入力として来る。変換中の文字は待つ
+  pasteInput.addEventListener('input', (e) => { if (!e.isComposing && pasteInput.value) pasteFromBox(pasteInput.value); });
+  pasteInput.addEventListener('compositionend', () => { if (pasteInput.value) pasteFromBox(pasteInput.value); });
 
   // ===== 実機の確認用（?debug を付けたときだけ）: タップやフォーカスの出来事を画面に出す =====
   // ?debug=test は自動テスト用で、画面には何も出さず window.__board だけを用意する
@@ -1154,6 +1344,7 @@
   updateBaseline();
   try { setProtected(JSON.parse(localStorage.getItem(KEY_PROT))); } catch (_) { }
   net.connect();
-  focusInput();
+  updateKeyboard();
+  if (!TOUCH_UI) focusInput();
   requestRender();
 })();
