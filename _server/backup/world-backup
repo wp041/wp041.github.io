@@ -1,0 +1,71 @@
+#!/bin/bash
+# 掲示板（world-server）のバックアップ。world-backup.timer で1時間ごとに動く。
+#  1) 1日1回、DB まるごとのスナップショットを /mnt/backup/world/ へ（gzip、30日分残す）
+#  2) 毎回、全書き込みの履歴を月ごとの TSV に書き出して ~/world-backup-repo に commit し、
+#     origin が設定されていれば push する（GitHub の非公開リポジトリ）
+# 復元は ~/world-backup-repo/README.md を参照。
+set -u
+DEST=/mnt/backup/world; KEEP=30
+REPO=$HOME/world-backup-repo
+DATA=$HOME/world-server/data
+KEY=$HOME/.ssh/world_backup_deploy
+rc=0
+
+# --- 1) DB のスナップショット（SQLite のバックアップ API で、書き込み中でも整合した状態を取る）
+mkdir -p "$DEST"
+day=$(date +%Y%m%d)
+if ! ls "$DEST"/world-"$day"-*.db.gz >/dev/null 2>&1; then
+  ts=$(date +%Y%m%d-%H%M)
+  if docker exec world-server python -c "
+import sqlite3
+s = sqlite3.connect('/data/world.db'); d = sqlite3.connect('/data/snapshot.db')
+s.backup(d); d.close()"; then
+    gzip -c "$DATA/snapshot.db" > "$DEST/world-$ts.db.gz.tmp" && mv "$DEST/world-$ts.db.gz.tmp" "$DEST/world-$ts.db.gz" || rc=1
+    docker exec world-server rm -f /data/snapshot.db
+    ls -1 "$DEST"/world-*.db.gz | head -n -$KEEP | xargs -r rm -f
+  else
+    echo "snapshot failed" >&2; rc=1
+  fi
+fi
+
+# --- 2) 履歴の TSV を書き出して git へ
+if [ -d "$REPO/.git" ]; then
+  if docker exec world-server python -c "
+import json, os, sqlite3, time
+db = sqlite3.connect('file:/data/world.db?mode=ro', uri=True)
+out = '/data/export'
+os.makedirs(out + '/edits', exist_ok=True)
+files = {}
+# edits: 1行1書き込み。id, 時刻(ms), x, y, 文字(JSON文字列。空文字は消去、\"\\u0001\" は全角の右半分)
+for i, ts, x, y, ch in db.execute('SELECT id, ts, x, y, ch FROM edits ORDER BY id'):
+    month = time.strftime('%Y-%m', time.gmtime(ts / 1000 + 9 * 3600))
+    f = files.get(month)
+    if f is None:
+        f = files[month] = open(f'{out}/edits/{month}.tsv.tmp', 'w', encoding='utf-8')
+        f.write('id\tts\tx\ty\tch\n')
+    f.write(f'{i}\t{ts}\t{x}\t{y}\t{json.dumps(ch, ensure_ascii=False)}\n')
+for month, f in files.items():
+    f.close(); os.replace(f'{out}/edits/{month}.tsv.tmp', f'{out}/edits/{month}.tsv')
+with open(out + '/cells.tsv.tmp', 'w', encoding='utf-8') as f:
+    f.write('x\ty\tch\n')
+    for x, y, ch in db.execute('SELECT x, y, ch FROM cells ORDER BY y, x'):
+        f.write(f'{x}\t{y}\t{json.dumps(ch, ensure_ascii=False)}\n')
+os.replace(out + '/cells.tsv.tmp', out + '/cells.tsv')"; then
+    mkdir -p "$REPO/edits"
+    cp "$DATA"/export/edits/*.tsv "$REPO/edits/" 2>/dev/null
+    cp "$DATA/export/cells.tsv" "$REPO/cells.tsv"
+    cd "$REPO" || exit 1
+    git add -A
+    if ! git diff --cached --quiet; then
+      git -c user.name="world-backup" -c user.email="world-backup@localhost" commit -q -m "backup $(date '+%Y-%m-%d %H:%M')" || rc=1
+    fi
+    if git remote get-url origin >/dev/null 2>&1; then
+      GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes -o BatchMode=yes" git push -q origin HEAD 2>&1 || { echo "push failed" >&2; rc=1; }
+    fi
+  else
+    echo "export failed" >&2; rc=1
+  fi
+fi
+
+echo "world backup done rc=$rc"
+exit $rc

@@ -1,0 +1,6 @@
+[Unit]
+Description=Back up the world board (DB snapshot + history export to git)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/world-backup
