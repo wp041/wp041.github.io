@@ -1,13 +1,16 @@
 #!/bin/bash
 # 掲示板（world-server）のバックアップ。world-backup.timer で1時間ごとに動く。
 #  1) 1日1回、DB まるごとのスナップショットを /mnt/backup/world/ へ（gzip、30日分残す）
-#  2) 毎回、全書き込みの履歴を月ごとの TSV に書き出して ~/world-backup-repo に commit し、
-#     origin が設定されていれば push する（GitHub の非公開リポジトリ）
-# 復元は ~/world-backup-repo/README.md を参照。
+#  2) 毎回、書き込みの履歴を日ごとの TSV（edits/YYYY-MM-DD.tsv、日本時間）と、いまの盤面（cells.tsv）に書き出して
+#     ~/world-backup-repo に commit し、origin が設定されていれば push する（GitHub の非公開リポジトリ）。
+#     書き出すのは、いちばん新しい日とその前日の分だけ（それより前の日のファイルは、もう変わらない）
+# 復元は ~/world-backup-repo/README.md（restore.py）を参照。週1回、world-backup-verify が復元を試して確かめる。
 set -u
-DEST=/mnt/backup/world; KEEP=30
-REPO=$HOME/world-backup-repo
-DATA=$HOME/world-server/data
+# 試すときは、環境変数で試し用サーバー・一時的な場所に向けられる（既定は本番）
+CONTAINER=${CONTAINER:-world-server}
+DEST=${DEST:-/mnt/backup/world}; KEEP=30
+REPO=${REPO:-$HOME/world-backup-repo}
+DATA=${DATA:-$HOME/world-server/data}
 KEY=$HOME/.ssh/world_backup_deploy
 rc=0
 
@@ -16,12 +19,12 @@ mkdir -p "$DEST"
 day=$(date +%Y%m%d)
 if ! ls "$DEST"/world-"$day"-*.db.gz >/dev/null 2>&1; then
   ts=$(date +%Y%m%d-%H%M)
-  if docker exec world-server python -c "
+  if docker exec "$CONTAINER" python -c "
 import sqlite3
 s = sqlite3.connect('/data/world.db'); d = sqlite3.connect('/data/snapshot.db')
 s.backup(d); d.close()"; then
     gzip -c "$DATA/snapshot.db" > "$DEST/world-$ts.db.gz.tmp" && mv "$DEST/world-$ts.db.gz.tmp" "$DEST/world-$ts.db.gz" || rc=1
-    docker exec world-server rm -f /data/snapshot.db
+    docker exec "$CONTAINER" rm -f /data/snapshot.db
     ls -1 "$DEST"/world-*.db.gz | head -n -$KEEP | xargs -r rm -f
   else
     echo "snapshot failed" >&2; rc=1
@@ -30,30 +33,43 @@ fi
 
 # --- 2) 履歴の TSV を書き出して git へ
 if [ -d "$REPO/.git" ]; then
-  if docker exec world-server python -c "
-import json, os, sqlite3, time
-db = sqlite3.connect('file:/data/world.db?mode=ro', uri=True)
-out = '/data/export'
-os.makedirs(out + '/edits', exist_ok=True)
+  # いちばん新しい日のファイルの前日から書き出す（はじめて日ごとにするときは、全部）
+  last=$(ls "$REPO"/edits/ 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.tsv$' | tail -1 | cut -c1-10)
+  since=0000-00-00
+  [ -n "$last" ] && since=$(date -d "$last -1 day" +%Y-%m-%d)
+  if docker exec -i -e SINCE="$since" "$CONTAINER" python - <<'EOF'
+import calendar, json, os, shutil, sqlite3, time
+since = os.environ["SINCE"]
+out = "/data/export"
+shutil.rmtree(out, ignore_errors=True)
+os.makedirs(out + "/edits")
+db = sqlite3.connect("file:/data/world.db?mode=ro", uri=True, isolation_level=None)
+db.execute("BEGIN")  # 履歴と盤面を、同じ時点で書き出す
+# 日本時間の since の 0 時（ミリ秒）
+t0 = 0 if since == "0000-00-00" else (calendar.timegm(time.strptime(since, "%Y-%m-%d")) - 9 * 3600) * 1000
 files = {}
-# edits: 1行1書き込み。id, 時刻(ms), x, y, 文字(JSON文字列。空文字は消去、\"\\u0001\" は全角の右半分)
-for i, ts, x, y, ch in db.execute('SELECT id, ts, x, y, ch FROM edits ORDER BY id'):
-    month = time.strftime('%Y-%m', time.gmtime(ts / 1000 + 9 * 3600))
-    f = files.get(month)
+# edits: 1行1書き込み。id, 時刻(ms), x, y, 文字(JSON文字列。空文字は消去、"\u0001" は全角の右半分)
+for i, ts, x, y, ch in db.execute("SELECT id, ts, x, y, ch FROM edits WHERE ts >= ? ORDER BY id", (t0,)):
+    day = time.strftime("%Y-%m-%d", time.gmtime(ts / 1000 + 9 * 3600))
+    f = files.get(day)
     if f is None:
-        f = files[month] = open(f'{out}/edits/{month}.tsv.tmp', 'w', encoding='utf-8')
-        f.write('id\tts\tx\ty\tch\n')
-    f.write(f'{i}\t{ts}\t{x}\t{y}\t{json.dumps(ch, ensure_ascii=False)}\n')
-for month, f in files.items():
-    f.close(); os.replace(f'{out}/edits/{month}.tsv.tmp', f'{out}/edits/{month}.tsv')
-with open(out + '/cells.tsv.tmp', 'w', encoding='utf-8') as f:
-    f.write('x\ty\tch\n')
-    for x, y, ch in db.execute('SELECT x, y, ch FROM cells ORDER BY y, x'):
-        f.write(f'{x}\t{y}\t{json.dumps(ch, ensure_ascii=False)}\n')
-os.replace(out + '/cells.tsv.tmp', out + '/cells.tsv')"; then
+        f = files[day] = open(f"{out}/edits/{day}.tsv", "w", encoding="utf-8")
+        f.write("id\tts\tx\ty\tch\n")
+    f.write(f"{i}\t{ts}\t{x}\t{y}\t{json.dumps(ch, ensure_ascii=False)}\n")
+for f in files.values():
+    f.close()
+with open(out + "/cells.tsv", "w", encoding="utf-8") as f:
+    f.write("x\ty\tch\n")
+    for x, y, ch in db.execute("SELECT x, y, ch FROM cells ORDER BY y, x"):
+        f.write(f"{x}\t{y}\t{json.dumps(ch, ensure_ascii=False)}\n")
+db.execute("COMMIT")
+EOF
+  then
     mkdir -p "$REPO/edits"
     cp "$DATA"/export/edits/*.tsv "$REPO/edits/" 2>/dev/null
     cp "$DATA/export/cells.tsv" "$REPO/cells.tsv"
+    # 前の月ごとのファイル（edits/YYYY-MM.tsv）は、日ごとのファイルに置き換えたので消す（git の履歴には残る）
+    [ "$since" = 0000-00-00 ] && rm -f "$REPO"/edits/[0-9][0-9][0-9][0-9]-[0-9][0-9].tsv
     cd "$REPO" || exit 1
     git add -A
     if ! git diff --cached --quiet; then

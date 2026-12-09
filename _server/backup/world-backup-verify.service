@@ -1,0 +1,6 @@
+[Unit]
+Description=Verify the world board backup by restoring it from GitHub and comparing with the live DB
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/world-backup-verify

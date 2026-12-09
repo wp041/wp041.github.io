@@ -1,0 +1,62 @@
+#!/bin/bash
+# 掲示板のバックアップを、実際に復元して確かめる。world-backup-verify.timer で週1回動く。
+#  1) GitHub のバックアップ（world-board-backup）を一時的な場所に取ってきて、restore.py で world.db を作り直す
+#  2) 本番の DB の写しと照らし合わせる
+#     - 作り直した DB が壊れていない（integrity_check）
+#     - 履歴: バックアップにある最後の書き込みまで、本番と1件ずつ同じ
+#     - 盤面: バックアップのあとに書かれていないマスは、本番と同じ
+# 結果はログに残る（journalctl --user -u world-backup-verify）。合わなければ終了コード 1。
+set -u
+# 試すときは、環境変数で試し用サーバー・一時的な場所に向けられる（既定は本番）
+CONTAINER=${CONTAINER:-world-server}
+REPO=${REPO:-$HOME/world-backup-repo}
+DATA=${DATA:-$HOME/world-server/data}
+RESTORE=${RESTORE:-$HOME/.local/bin/world-restore}
+KEY=$HOME/.ssh/world_backup_deploy
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"; docker exec "$CONTAINER" rm -f /data/verify.db' EXIT
+
+url=$(git -C "$REPO" remote get-url origin) || { echo "バックアップの GitHub の場所がわかりません" >&2; exit 1; }
+GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes -o BatchMode=yes" git clone -q --depth 1 "$url" "$TMP/repo" \
+  || { echo "GitHub からバックアップを取ってこられません" >&2; exit 1; }
+python3 "$RESTORE" "$TMP/repo" "$TMP/restored.db" || { echo "作り直せません" >&2; exit 1; }
+
+# 本番の DB を、書き込み中でも整合した状態で写す
+docker exec "$CONTAINER" python -c "
+import sqlite3
+s = sqlite3.connect('/data/world.db'); d = sqlite3.connect('/data/verify.db')
+s.backup(d); d.close()" || { echo "本番の DB を写せません" >&2; exit 1; }
+
+python3 - "$TMP/restored.db" "$DATA/verify.db" <<'EOF'
+import sqlite3, sys, time
+restored, live = sys.argv[1], sys.argv[2]
+db = sqlite3.connect(f"file:{restored}?mode=ro", uri=True)
+db.execute("ATTACH ? AS live", (f"file:{live}?immutable=1",))
+problems = []
+ok = db.execute("PRAGMA main.integrity_check").fetchone()[0]
+if ok != "ok":
+    problems.append(f"作り直した DB が壊れている: {ok}")
+n, last, last_ts = db.execute("SELECT count(*), max(id), max(ts) FROM main.edits").fetchone()
+last = last or 0
+# 履歴: バックアップにある最後の書き込みまでは、本番と1件ずつ同じ
+missing = db.execute("SELECT count(*) FROM (SELECT * FROM live.edits WHERE id <= ? EXCEPT SELECT * FROM main.edits)", (last,)).fetchone()[0]
+extra = db.execute("SELECT count(*) FROM (SELECT * FROM main.edits EXCEPT SELECT * FROM live.edits)").fetchone()[0]
+if missing or extra:
+    problems.append(f"履歴が本番と違う（バックアップにない {missing} 件、本番にない・違う {extra} 件）")
+# 盤面: バックアップのあとに書かれていないマスは、本番と同じ
+later = "(x, y) NOT IN (SELECT x, y FROM live.edits WHERE id > :last)"
+diff = db.execute(f"""SELECT
+  (SELECT count(*) FROM (SELECT x, y, ch FROM main.cells EXCEPT SELECT x, y, ch FROM live.cells) WHERE {later}) +
+  (SELECT count(*) FROM (SELECT x, y, ch FROM live.cells EXCEPT SELECT x, y, ch FROM main.cells) WHERE {later})""",
+  {"last": last}).fetchone()[0]
+cells = db.execute("SELECT count(*) FROM main.cells").fetchone()[0]
+if diff:
+    problems.append(f"盤面が本番と {diff} マス違う")
+after = db.execute("SELECT count(*) FROM live.edits WHERE id > ?", (last,)).fetchone()[0]
+when = time.strftime("%Y-%m-%d %H:%M（日本時間）", time.gmtime(last_ts / 1000 + 9 * 3600)) if last_ts else "-"
+if problems:
+    print("NG: " + " / ".join(problems))
+    sys.exit(1)
+print(f"OK: GitHub のバックアップから作り直した DB が本番と一致（履歴 {n:,} 件、盤面 {cells:,} マス。"
+      f"バックアップの最後の書き込み {when}、そのあとの書き込み {after:,} 件）")
+EOF
