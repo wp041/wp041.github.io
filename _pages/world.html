@@ -29,7 +29,8 @@ description: だれでも、どこにでも書ける匿名の掲示板。上か�
       font-optical-sizing: auto; -webkit-text-size-adjust: 100%;
     }
     button { font: inherit; color: var(--blue); background: none; border: 0; padding: 0; cursor: pointer; }
-    #tw-canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: text; display: block; }
+    /* 長押しは範囲選択に使うので、iPhone の標準のメニューや文字選択を出さない */
+    #tw-canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: text; display: block; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
     #tw-canvas.panning { cursor: grabbing; }
     /* IME 用の見えない入力欄。カーソル位置に追従させて変換候補をそこに出す */
     #tw-input {
@@ -39,13 +40,14 @@ description: だれでも、どこにでも書ける匿名の掲示板。上か�
     }
     .tw-panel { position: fixed; z-index: 2; background: var(--paper); border: 1px solid var(--blue); }
     /* 左下: クレジット（サイトの .credit と同じ） */
-    .credit { position: fixed; left: 0.5rem; bottom: 0.25rem; max-width: 80%; padding: 3px; padding-right: 3em; z-index: 2; font-size: 0.7rem; font-weight: 300; pointer-events: none; }
+    /* 画面の切り欠き（ノッチ・ホームバー）にかからないよう、env(safe-area-inset-*) の分ずらす */
+    .credit { position: fixed; left: calc(0.5rem + env(safe-area-inset-left)); bottom: calc(0.25rem + env(safe-area-inset-bottom)); max-width: 80%; padding: 3px; padding-right: 3em; z-index: 2; font-size: 0.7rem; font-weight: 300; pointer-events: none; }
     .credit a { color: var(--blue); pointer-events: auto; }
     /* 右下: ロゴ（サイトの .logo と同じ） */
-    .logo img { height: 2em; position: fixed; right: 0.5rem; bottom: 0.5rem; z-index: 2; }
+    .logo img { height: 2em; position: fixed; right: calc(0.5rem + env(safe-area-inset-right)); bottom: calc(0.5rem + env(safe-area-inset-bottom)); z-index: 2; }
     /* 右上: バーガーボタン（サイトのスマホ表示 _sass/1-column.scss と同じ） */
     #menu-btn-check { display: none; }
-    .menu-btn { position: fixed; top: 1rem; right: 1rem; display: flex; height: 2rem; width: 2rem; justify-content: center; align-items: center; z-index: 90; cursor: pointer; }
+    .menu-btn { position: fixed; top: calc(1rem + env(safe-area-inset-top)); right: calc(1rem + env(safe-area-inset-right)); display: flex; height: 2rem; width: 2rem; justify-content: center; align-items: center; z-index: 90; cursor: pointer; }
     .menu-btn span, .menu-btn span::before, .menu-btn span::after { content: ''; display: block; height: 3px; width: 25px; border-radius: 3px; background-color: var(--blue); position: absolute; }
     .menu-btn span::before { bottom: 8px; }
     .menu-btn span::after { top: 8px; }
@@ -54,23 +56,36 @@ description: だれでも、どこにでも書ける匿名の掲示板。上か�
     #menu-btn-check:checked ~ .menu-btn span::after { top: 0; transform: rotate(-45deg); }
     .menu-content { width: 100%; height: 100%; position: fixed; top: 0; left: 100%; opacity: 0; z-index: 80; background-color: #f9f9f4; transition: opacity 0.5s; overflow: auto; }
     #menu-btn-check:checked ~ .menu-content { left: 0; opacity: 1; }
-    .menu-content .nav { font-size: 0.9rem; text-align: right; padding: 100px 1rem 1rem; }
+    .menu-content .nav { font-size: 0.9rem; text-align: right; padding: calc(100px + env(safe-area-inset-top)) calc(1rem + env(safe-area-inset-right)) 1rem 1rem; }
     .menu-content .nav a, .menu-content .nav button { color: var(--blue); text-decoration: underline; }
     /* お知らせの流れる文字（_sass/main.scss の疑似marquee と同じ） */
     .marquee-area { overflow: hidden; }
     .marquee { display: inline-block; white-space: nowrap; min-width: 100%; animation: marquee 6s linear infinite; }
     @keyframes marquee { 0% { transform: translate(100%); } 100% { transform: translate(-100%); } }
     /* バーガーボタンの下: 座標・人数と操作。キャンバスの操作を邪魔しないようボタン以外はクリックを通す */
-    #tw-side { position: fixed; top: 3.4rem; right: 1rem; z-index: 3; font-size: 0.7rem; text-align: right; pointer-events: none; }
+    #tw-side { position: fixed; top: calc(3.4rem + env(safe-area-inset-top)); right: calc(1rem + env(safe-area-inset-right)); z-index: 3; font-size: 0.7rem; text-align: right; pointer-events: none; }
     #tw-side button { color: var(--blue); text-decoration: underline; pointer-events: auto; }
     #tw-hud { user-select: none; font-variant-numeric: tabular-nums; }
     #menu-btn-check:checked ~ #tw-side { visibility: hidden; }
-    #tw-timeline { left: 50%; bottom: 4.2rem; transform: translateX(-50%); width: min(720px, calc(100vw - 24px)); box-sizing: border-box; padding: 6px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 0.8rem; }
-    @media (max-width: 699px) { #tw-timeline { bottom: 5.8rem; } } /* スマホはクレジットが4行になるのでその上に */
+    #tw-side button.off { opacity: .35; }
+    /* 指で使う端末だけに出すボタン（取り消し・貼り付け）と、キーボードが開いている間だけ出すボタン */
+    .touch-only, .kb-only { display: none; }
+    @media (pointer: coarse) { .touch-only { display: inline; } }
+    body.kb-open .kb-only { display: inline; }
+    /* スマホでキーボードが開いている間は、狭い画面を広く使うためにクレジットとロゴを隠す */
+    body.kb-open .credit, body.kb-open .logo { display: none; }
+    /* 年表のバー・選択のボタン・貼り付けの欄は、クレジット（またはスマホのキーボード）のすぐ上に出す。位置は world.js が --above-credit に入れる */
+    #tw-timeline { left: 50%; bottom: var(--above-credit, calc(4.2rem + env(safe-area-inset-bottom))); transform: translateX(-50%); width: min(720px, calc(100vw - 24px)); box-sizing: border-box; padding: 6px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 0.8rem; }
     #tw-timeline button { width: 1.8em; height: 1.6em; border: 1px solid var(--blue); }
     #tw-tl-range { flex: 1; min-width: 160px; accent-color: var(--blue); }
     #tw-tl-date { white-space: nowrap; font-weight: 300; font-variant-numeric: tabular-nums; }
-    #tw-toast { left: 50%; top: 1rem; transform: translateX(-50%); padding: 3px 10px; font-size: 0.8rem; opacity: 0; transition: opacity .2s; pointer-events: none; }
+    /* 指で範囲を選んだときのボタンと、貼り付けの欄（年表のバーと同じ場所に出す） */
+    #tw-selbar, #tw-pastebox { left: 50%; bottom: var(--above-credit, calc(4.2rem + env(safe-area-inset-bottom))); transform: translateX(-50%); padding: 6px 12px; font-size: 0.8rem; white-space: nowrap; }
+    #tw-selbar button, #tw-pastebox button { text-decoration: underline; }
+    #tw-pastebox { display: flex; gap: 10px; align-items: center; }
+    #tw-pastebox textarea { width: min(60vw, 320px); height: 3em; box-sizing: border-box; padding: 4px; font: 16px "Noto Sans JP", sans-serif; color: var(--blue); background: var(--paper); border: 1px solid var(--blue); border-radius: 0; resize: none; }
+    #tw-pastebox textarea:focus { outline: none; } /* サイトの決まりどおり 1px の線だけにする */
+    #tw-toast { left: 50%; top: calc(1rem + env(safe-area-inset-top)); transform: translateX(-50%); padding: 3px 10px; font-size: 0.8rem; opacity: 0; transition: opacity .2s; pointer-events: none; }
     #tw-toast.show { opacity: 1; }
     [hidden] { display: none !important; }
   </style>
@@ -114,6 +129,17 @@ description: だれでも、どこにでも書ける匿名の掲示板。上か�
     <br>
     <br>
     <button type="button" data-act="zoomin">拡大</button> / <button type="button" data-act="zoomout">縮小</button>
+    <span class="touch-only">
+      <br>
+      <button type="button" data-act="undo">取り消し</button> / <button type="button" data-act="redo">やり直し</button>
+      <br>
+      <button type="button" data-act="paste">貼り付け</button>
+    </span>
+    <span class="kb-only">
+      <br>
+      <br>
+      <button type="button" data-act="kbclose">キーボードを閉じる</button>
+    </span>
   </div>
 
   <div id="tw-timeline" class="tw-panel" hidden>
@@ -121,6 +147,19 @@ description: だれでも、どこにでも書ける匿名の掲示板。上か�
     <input type="range" id="tw-tl-range" min="0" max="0" value="0" aria-label="時点">
     <span id="tw-tl-date"></span>
     <button type="button" id="tw-tl-close" aria-label="年表を閉じる" title="閉じて今に戻る">×</button>
+  </div>
+
+  {% comment %} 指で範囲を選んだときに出すボタン {% endcomment %}
+  <div id="tw-selbar" class="tw-panel" hidden>
+    <button type="button" data-act="sel-copy">コピー</button> /
+    <button type="button" data-act="sel-cut">切り取り</button> /
+    <button type="button" data-act="sel-clear">消す</button> /
+    <button type="button" data-act="sel-cancel">解除</button>
+  </div>
+  {% comment %} 貼り付けボタンでクリップボードを読めないブラウザ用: ここに長押しで貼り付けてもらう {% endcomment %}
+  <div id="tw-pastebox" class="tw-panel" hidden>
+    <textarea id="tw-pastebox-input" placeholder="ここを長押しして「ペースト」" aria-label="貼り付ける文字"></textarea>
+    <button type="button" data-act="pastebox-close">閉じる</button>
   </div>
 
   <div id="tw-toast" class="tw-panel"></div>
