@@ -50,7 +50,9 @@ if (siteDir) {
   pageUrl = `http://127.0.0.1:${siteServer.address().port}/yourworldoftext/`;
 }
 const origin = new URL(pageUrl).origin;
-const production = new URL(pageUrl).protocol === 'https:';
+// 手元・LAN のページ（localhost・127.0.0.1・192.168.x.x）だけが試し用サーバーにつながる（world.js と同じ決まり）。
+// それ以外は本番につながるので、書き込むシナリオは動かさない（http で開いた本番のページも）
+const production = !/^(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|\[::1\])$/.test(new URL(pageUrl).hostname);
 
 // ===== ブラウザと画面 =====
 const pick = (name) => { if (!devices[name]) throw new Error(`Playwright に ${name} の設定がありません`); return devices[name]; };
@@ -594,6 +596,38 @@ const SCENARIOS = {
       if (url !== null) {
         const m = /#(-?\d+),(-?\d+)$/.exec(url || '');
         expect(m && Math.abs(+m[1] - 500) <= 1 && Math.abs(+m[2] - 300) <= 1, `リンクが見ている場所を指していない（${url}）`);
+      }
+      return page;
+    },
+  },
+  // 開いた場所で、つなぐ先が正しく変わるか（手元・LAN → 試し用サーバー、公開しているサイト → 本番。http で開かれても本番）。
+  // 本物のサーバーにはつながず、横取りして、つなごうとした先だけを見る。ページは、テストしているサイトのものを出す
+  'server-choice': {
+    on: ['chromium-desktop', 'webkit-iphone'],
+    async run(t) {
+      const TEST = 'ws://192.168.10.14:8096/', PROD = 'wss://world.okiko.cc/';
+      const cases = [
+        ['http://127.0.0.1:4000', TEST], ['http://localhost:4000', TEST], ['http://192.168.10.14:4000', TEST],
+        ['https://oki.half-create.org', PROD], ['http://oki.half-create.org', PROD], ['https://wp041.github.io', PROD],
+      ];
+      let page;
+      for (const [host, want] of cases) {
+        const ctx = await t.newContext();
+        const tried = [];
+        await ctx.routeWebSocket(() => true, (ws) => { tried.push(ws.url()); ws.close(); });
+        await ctx.route((u) => u.origin === host, async (route) => {
+          const u = new URL(route.request().url());
+          await route.fulfill({ response: await route.fetch({ url: origin + u.pathname + u.search }) });
+        });
+        page = await ctx.newPage();
+        t.pages.push(page);
+        page.on('pageerror', (e) => t.errors.push(`例外（${host}）: ${e.message}`));
+        await page.goto(`${host}/yourworldoftext/?debug=test`);
+        await page.waitForFunction(() => window.__board, null, { timeout: 10000 });
+        await sleep(300);
+        const at = await page.evaluate(() => location.origin);
+        expect(at === host, `${host} で開いたつもりが、${at} になった（ブラウザが https に変えた？）`);
+        expect(tried[0] === want, `${host} で開いたら ${want === PROD ? '本番' : '試し用サーバー'}（${want}）につなぐはずが、${tried[0] || 'どこにもつながない'}`);
       }
       return page;
     },

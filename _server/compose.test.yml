@@ -2,7 +2,7 @@
 # 自宅サーバーの ~/world-server-test で:
 #   docker compose -f compose.test.yml -p world-test up -d --build
 # サーバーの変更は、まずここに入れて _server/test/ のテストを通してから本番（compose.yml）に入れる。
-# http で開いたページ（手元・LAN の試し用ページ）は、ここ（:8096）につながる。
+# 手元・LAN で開いたページ（localhost・127.0.0.1・192.168.x.x）は、ここ（:8096）につながる。
 services:
   world-test:
     build: .
