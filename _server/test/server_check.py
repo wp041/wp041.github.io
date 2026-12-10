@@ -69,7 +69,17 @@ async def main():
     print(f"試し用サーバー {URL} を確かめます", flush=True)
 
     print("つなぐ相手の確認（Origin）", flush=True)
-    for origin, label in [(None, "Origin なし"), ("https://evil.example", "知らないサイト")]:
+    for origin in ["https://oki.half-create.org", "http://oki.half-create.org", "https://wp041.github.io"]:
+        try:
+            ws, first = await open_client(origin)
+            await ws.close()
+            check(first.get("t") == "p", f"公開しているサイト {origin} からつなげる")
+        except websockets.exceptions.InvalidStatus as e:
+            check(False, f"公開しているサイト {origin} からつなげる（{e.response.status_code}）")
+    for origin, label in [(None, "Origin なし"), ("https://evil.example", "知らないサイト"),
+                          ("https://oki.half-create.org.evil.example", "名前を似せたサイト"),
+                          ("https://evil.half-create.org", "同じドメインのほかの名前"),
+                          ("http://oki.half-create.org:8080", "ポート違い")]:
         try:
             ws = await connect(URL, origin=origin)
             await ws.close()

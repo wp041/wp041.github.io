@@ -13,7 +13,7 @@
 # お望みのカスタム変数を作成することができ, テンプレートから {{ site.myvariable }}経由でアクセスすることができます.
 
 title: 白書大木
-url: https://wp041.github.io # OGP などの絶対URLに使う（未指定だとローカルビルドで変な値になる）
+url: https://oki.half-create.org # OGP などの絶対URLに使う（未指定だとローカルビルドで変な値になる）
 baseurl: ""
 email: 041.whitepaper@gmail.com
 description: >- # これは "baseurl: "までの改行を無視することを意味する。

@@ -16,9 +16,11 @@
   const MAX_FS = 72;
   const DEFAULT_FS = 16;
   // 公開サイト（https）は Cloudflare Tunnel 経由で本番へ。
-  // http で開いたページ（手元・LAN の試し用ページ）は、試し用サーバー（:8096）へ。テストや実機確認で本番に書き込まないため
+  // 手元・LAN で開いたページ（localhost・127.0.0.1・192.168.x.x。手元のテストや LAN の試し用ページ）は、試し用サーバー（:8096）へ。
+  // テストや実機確認で本番に書き込まないため。それ以外（公開しているサイト。http で開かれても）は本番へ
+  const LOCAL_PAGE = /^(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|\[::1\])$/.test(location.hostname);
   const WS_URL = new URLSearchParams(location.search).get('server') ||
-    (location.protocol === 'https:' ? 'wss://world.okiko.cc/' : 'ws://192.168.10.14:8096/');
+    (LOCAL_PAGE ? 'ws://192.168.10.14:8096/' : 'wss://world.okiko.cc/');
   const KEY_VIEW = 'tw:board:view';
   const KEY_PREFS = 'tw:prefs';
   const KEY_PROT = 'tw:board:protected';

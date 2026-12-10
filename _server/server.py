@@ -29,7 +29,8 @@ PORT = int(os.environ.get("PORT", "8095"))
 DB_PATH = os.environ.get("DB_PATH", "/data/world.db")
 ALLOWED_ORIGINS = re.compile(os.environ.get(
     "ALLOWED_ORIGINS",
-    r"^(https://wp041\.github\.io|http://(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3})(:\d+)?)$",
+    # 公開しているサイト（oki.half-create.org。Cloudflare を通るので http でも開ける。前の wp041.github.io はそこへ転送される）と、手元・LAN
+    r"^(https?://oki\.half-create\.org|https://wp041\.github\.io|http://(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3})(:\d+)?)$",
 ))
 CHUNK_W, CHUNK_H = 32, 16
 MAX_ABS = 10**9
